@@ -26,7 +26,7 @@ sealed interface WebViewEvent {
     data class MessageReceived(val message: String, val origin: String) : WebViewEvent
     data class MessageBridgeUnavailable(val reason: String) : WebViewEvent
 
-    /** 폴백 화면의 닫기 버튼으로 SDK가 웹뷰를 해제한 뒤 한 번 보낸다. 이후 이벤트는 없다(iOS webViewPluginDidClose). */
+    /** 폴백 화면의 닫기 버튼으로 SDK가 웹뷰를 해제한 뒤 보낸다. 이후 다른 이벤트는 없다(iOS webViewPluginDidClose와 같음). */
     data object Closed : WebViewEvent
 
     /**

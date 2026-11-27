@@ -45,7 +45,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.goatwebview.sdk.WebViewCache
+import com.goatwebview.sdk.WebViewData
 import com.goatwebview.sdk.WebViewConfig
 import com.goatwebview.sdk.WebViewController
 import com.goatwebview.sdk.WebViewEvent
@@ -91,6 +91,7 @@ fun DemoScreen() {
     var input by rememberSaveable { mutableStateOf(START_URL) }
     var safeArea by rememberSaveable { mutableStateOf(SafeArea.Black) }
     var scrollBounce by rememberSaveable { mutableStateOf(true) }
+    var zoom by rememberSaveable { mutableStateOf(false) }
     var cornerRadius by rememberSaveable { mutableStateOf(CornerRadius.Off) }
     val density = LocalDensity.current.density
     // 팝업은 safe area와 겹치지 않을 만큼 마진을 준다. 바깥에는 배경을 두지 않아 창 배경이 그대로 보인다.
@@ -132,7 +133,7 @@ fun DemoScreen() {
     fun clearCache() {
         status = try {
             val current = controller
-            if (current != null) current.clearCache(true) else WebViewCache.clear(context)
+            if (current != null) current.cleanCache(includeStorage = false) else WebViewData.clear(context)
             "캐시를 비웠습니다."
         } catch (e: RuntimeException) {
             "캐시를 비우지 못했습니다: ${e.message}"
@@ -187,6 +188,16 @@ fun DemoScreen() {
                     },
                 )
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Zoom (pinch)", Modifier.weight(1f))
+                Switch(
+                    checked = zoom,
+                    onCheckedChange = {
+                        zoom = it
+                        controller?.setZoomEnabled(it)
+                    },
+                )
+            }
             Text("Corner radius")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CornerRadius.entries.forEach { preset ->
@@ -219,6 +230,7 @@ fun DemoScreen() {
                 visible = showing,
                 safeArea = safeArea,
                 scrollBounce = scrollBounce,
+                zoom = zoom,
                 cornerRadius = cornerRadius,
                 onCreated = { controller = it },
                 onEvent = { event ->
@@ -254,6 +266,7 @@ private fun WebViewHost(
     visible: Boolean,
     safeArea: SafeArea,
     scrollBounce: Boolean,
+    zoom: Boolean,
     cornerRadius: CornerRadius,
     onCreated: (WebViewController) -> Unit,
     onEvent: (WebViewEvent) -> Unit,
@@ -267,6 +280,7 @@ private fun WebViewHost(
                 val controller = it.controller
                 controller.applySafeArea(safeArea)
                 controller.setScrollBounceEnabled(scrollBounce)
+                controller.setZoomEnabled(zoom)
                 controller.applyCornerRadius(cornerRadius, context.resources.displayMetrics.density)
                 controller.setVisible(visible)
                 onCreated(controller)

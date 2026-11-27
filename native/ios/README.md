@@ -28,7 +28,7 @@ native/ios/
 │   │   ├── WebViewPluginDelegate.swift    # delegate·오류 (≙ WebViewEvent.kt)
 │   │   ├── WebViewConfig.swift            # 출처·URL 검사, 주입 스크립트 (≙ WebViewConfig.kt)
 │   │   ├── ContainerView.swift            # safe area 비우기와 상단 띠
-│   │   ├── WebViewCache.swift             # 앱 공용 캐시 비우기 (≙ WebViewCache.kt)
+│   │   ├── CacheMode.swift                # 요청 캐시 방식 (≙ CacheMode.kt)
 │   │   ├── FallbackView.swift             # 폴백 화면
 │   │   └── UnityWrapper/GoatUnityWrapper.swift  # Unity C#용 @_cdecl 진입점
 │   ├── TestHost/                          # 테스트를 띄우는 빈 SwiftUI 앱(윈도·WebKit 프로세스 제공)
@@ -82,10 +82,16 @@ plugin.dispose()
 | `setFallbackTheme(_:)` | 폴백 화면 테마 `.light`(기본)·`.dark`·`.system`. [폴백 화면](#폴백-화면) 참고 |
 | `setStatusBarColor(r:g:b:a:)` | 컨테이너 위쪽 safe area(상태바·노치 영역)를 (r, g, b, a) 색(각 0...1)으로 칠합니다. 폴백 화면과 웹뷰는 색과 상관없이 위쪽 safe area 중 컨테이너와 겹치는 부분을 비우고 그 아래부터 채우며, 좌우 safe area는 가로 모드에서 노치가 있는 쪽만 피하고 반대쪽은 채웁니다(Android가 컷아웃만 피하는 것과 같음). 아래쪽 safe area(홈 인디케이터) 뒤는 채웁니다. safe area와 겹치지 않는 팝업형 컨테이너는 줄지 않습니다(Android와 같음). `a`가 0이면(기본값) 칠하지 않고 투명하게 비웁니다. Android와 같은 원시 타입 시그니처라 Unity C#의 `Color`를 그대로 넘길 수 있습니다. 상태바 아이콘 색은 호스트의 뷰 컨트롤러가 정합니다 |
 | `setScrollBounceEnabled(_:)` | 스크롤 끝에서 튕기는 효과(`scrollView.bounces`). 기본은 켜짐 |
-| `setRoundCornerRadius(topLeft:topRight:bottomLeft:bottomRight:)` | 웹 콘텐츠 영역(safe area를 피해 폴백 화면·웹뷰를 담은 `contentView`) 네 모서리 반지름(pt). 상단 띠와 컨테이너는 자르지 않으므로 풀스크린에서도 상태바 아래 웹 모서리가 보입니다. 음수는 0, 모두 0이면 자르지 않음. 같으면 `layer.cornerRadius`, 다르면 `CAShapeLayer` 마스크. Android와 같은 원시 타입 시그니처(Android는 px) |
+| `setZoomEnabled(_:)` | 핀치 줌 허용(기본 꺼짐). 페이지 viewport의 확대 제한을 무시해야 해서 WKWebView를 같은 설정으로 다시 만들고 마지막 로드를 다시 실행합니다 |
+| `setTransform(rotation:scaleX:scaleY:)` | 컨테이너를 중앙 기준으로 회전(도, 시계 방향 +)·확대합니다. 페이지가 아니라 뷰 자체를 바꿉니다 |
+| `setCacheMode(_:)` | 요청 캐시 방식 `CacheMode`(`.default`·`.noCache`·`.cacheElseLoad`·`.cacheOnly`). 다음 로드부터 적용됩니다 |
+| `cleanCache(includeStorage:completion:)` | 앱의 모든 웹뷰가 공유하는 리소스 캐시를 비우고, `includeStorage`면 웹 저장소도 지웁니다(쿠키 제외) |
+| `setRoundCornerRadius(topLeft:topRight:bottomLeft:bottomRight:)`, `setRoundCornerRadius(_:)` | 웹 콘텐츠 영역(safe area를 피해 폴백 화면·웹뷰를 담은 `contentView`) 모서리 반지름(pt, `CGFloat`). 상단 띠와 컨테이너는 자르지 않으므로 풀스크린에서도 상태바 아래 웹 모서리가 보입니다. 음수·NaN은 0, 반경은 짧은 변의 절반을 넘지 않음. 같으면 `layer.cornerRadius`, 다르면 `CAShapeLayer` 마스크(Android는 px) |
 | `setSuspended(_:)` | 페이지의 미디어 재생을 멈추거나 다시 시작합니다. JavaScript 실행은 멈추지 않습니다 |
 | `dispose()` | 로드를 멈추고 뷰를 떼며 핸들러를 해제합니다. 여러 번 불러도 안전하고 이후 콜백은 없습니다. 부르지 않고 놓아도 해제될 때 로드를 멈추고 뷰를 뗍니다 |
-| `WebViewCache.clear(completionHandler:)` (static) | 앱의 모든 웹뷰가 공유하는 디스크·메모리 캐시를 비웁니다. 쿠키와 웹 저장소는 유지합니다 |
+| `WebViewPlugin.clearCache(includeDiskFiles:completion:)`, `clearData(completion:)`, `clearCookies(completion:)` (static) | 웹뷰 없이 앱 공용 리소스 캐시, 쿠키를 뺀 모든 웹 데이터, 쿠키를 지웁니다 |
+
+파일 첨부(`<input type="file">`)는 iOS 18.4 이상에서 `PHPickerViewController`로 갤러리(사진·동영상)만 엽니다. 고른 파일은 임시 폴더에 복사해 페이지에 넘깁니다.
 
 `WebViewPluginDelegate`의 메서드는 모두 선택 구현이며 메인 스레드에서 호출됩니다.
 
@@ -137,7 +143,8 @@ DEBUG 빌드에서는 iOS 16.4 이상에서 Safari 웹 검사기로 볼 수 있�
 | `goBack`, `goForward`, `reload`, `stopLoading` | 같음 |
 | `setVisible` | `setVisibility` |
 | `setScrollBounceEnabled` | `setScrollBounceEnabled` |
-| `clearCache(includeDiskFiles)`, `WebViewCache.clear(context)` | `WebViewCache.clear(completionHandler:)`. iOS 캐시는 데이터 저장소 단위라 인스턴스 메서드는 없습니다 |
+| `setCacheMode`, `cleanCache(includeStorage)`, `setZoomEnabled`, `setTransform` | 같음 |
+| `WebViewData.clear(context)`, `WebViewData.clearCookies()` | `WebViewPlugin.clearData`, `WebViewPlugin.clearCookies` |
 | `WebViewEvent.ConsoleMessage` | `webViewPlugin(_:didReceiveConsoleMessage:)`. WKWebView에는 콘솔 콜백이 없어 `console.*`와 `error`·`unhandledrejection`을 받는 스크립트로 받습니다. 위치(`source`, `line`)는 호출 스택에서 best-effort로 뽑습니다 |
 | `pause`, `resume` | `setSuspended(true/false)`. 미디어 재생만 제어합니다 |
 | `destroy` | `dispose` |
@@ -202,7 +209,7 @@ DEBUG 빌드에서는 iOS 16.4 이상에서 Safari 웹 검사기로 볼 수 있�
 - **Display**는 웹뷰를 화면 전체(Fullscreen) 또는 설정 화면 위에 좌우 24pt·상하 96pt 마진을 둔 팝업(Popup)으로 엽니다. 설정 화면은 두 모드 모두 웹뷰 아래에 남으므로, 웹뷰가 비운 상단 safe area(Top safe area color Off)에는 Fullscreen에서도 Popup처럼 설정 화면이 보입니다. Popup은 바깥 설정 화면을 조작할 수 있어, 상단 색·바운스·캐시를 바꾸면 떠 있는 웹뷰에 바로 반영됩니다. 팝업은 safe area와 겹치지 않으므로 상단 띠 없이 웹뷰가 팝업을 그대로 채웁니다.
 - iOS에는 시스템 뒤로가기가 없으므로 표시 중에는 오른쪽 아래에 **Back** 버튼을 둡니다. 웹 기록이 있으면 웹에서 뒤로 가고, 없으면 웹뷰를 `dispose()`하고 설정 화면으로 돌아갑니다(Android 뒤로가기와 같음). 폴백 화면의 닫기 버튼도 같은 상태로 돌아갑니다. 다음 Load는 새 웹뷰에서 시작합니다.
 - 숨긴 웹뷰(Load 후 Show 전)는 터치를 받지 않아 아래 설정 화면을 그대로 조작할 수 있습니다(`PassthroughView.hitTest`).
-- **Clear Cache**는 `WebViewCache.clear`를 호출합니다.
+- **Clear Cache**는 `WebViewPlugin.clearCache`를 호출합니다. **Zoom (pinch)**는 `setZoomEnabled`를 호출합니다.
 - 화면 아래 상태 문구에는 `Started`, `Finished`(HTTP 상태 포함), `Error`, 캐시 결과를 표시합니다.
 
 ## 빌드·테스트
@@ -257,7 +264,10 @@ Unity 헤더를 쓰지 않으므로 SDK 빌드·테스트에 그대로 포함됩
 | `goatwebview_set_frame(gameObjectName, x, y, w, h)` | Android `setFrame`과 같습니다. 상단 safe area를 뺀 부모 뷰 영역에 대한 비율(0...1), 원점은 safe area 바로 아래 좌상단. y가 0이면 컨테이너를 부모 맨 위까지 늘려 상단 띠를 칠할 수 있게 합니다 |
 | `goatwebview_set_round_corner_radius(gameObjectName, tl, tr, bl, br)` | Unity 화면 픽셀을 `contentScaleFactor`로 나눠 pt로 바꿔 `setRoundCornerRadius`를 부릅니다 |
 | `goatwebview_get_url(gameObjectName)` | 현재 URL을 `strdup`한 문자열로 돌려줍니다(C#이 해제). 없으면 NULL |
-| `goatwebview_set_scroll_bounce_enabled`, `goatwebview_clear_cache()` | `setScrollBounceEnabled`, `WebViewCache.clear` |
+| `goatwebview_set_scroll_bounce_enabled`, `goatwebview_set_zoom_enabled`, `goatwebview_set_transform` | `setScrollBounceEnabled`, `setZoomEnabled`, `setTransform` |
+| `goatwebview_set_cache_mode(gameObjectName, mode)` | 0 default, 1 noCache, 2 cacheElseLoad, 3 cacheOnly. 범위 밖이면 `INVALID_CALL` |
+| `goatwebview_clean_cache(gameObjectName, requestId, includeStorage)` | `cleanCache` 후 같은 `requestId`로 `OnCacheCleaned`를 보냅니다 |
+| `goatwebview_clear_cookies()` | `WebViewPlugin.clearCookies` |
 | `goatwebview_set_console_message_enabled(gameObjectName, bool)` | 이 웹뷰의 웹 콘솔을 `OnConsoleMessage`로 보낼지(기본 false) |
 | `goatwebview_set_visibility`, `set_status_bar_color`, `set_suspended` | 같은 이름의 SDK API |
 | `goatwebview_set_fallback_theme(gameObjectName, theme)` | `theme`은 `int` 0 light, 1 dark, 2 system. 범위 밖이면 무시 |

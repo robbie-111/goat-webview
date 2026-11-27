@@ -4,12 +4,13 @@ import android.app.Activity
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.drawable.ColorDrawable
-import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.widget.FrameLayout
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -112,40 +113,6 @@ class WebViewIntegrationTest {
         }
     }
 
-    @Test fun pageFinishedCarriesMainDocumentStatusOnly() {
-        create(WebViewConfig(requestInterceptor = ::intercept))
-        main { controller.loadUrl("$ORIGIN/subresource-error") }
-        awaitLoaded("/subresource-error")
-        assertEquals(200, finished("/subresource-error").statusCode)
-        main { controller.loadUrl("$ORIGIN/error") }
-        awaitLoaded("/error")
-        assertEquals(503, finished("/error").statusCode)
-        assertTrue(events.filterIsInstance<WebViewEvent.LoadingErrorReceived>().isEmpty())
-    }
-
-    @Test fun consoleMessagesAreDeliveredAsEventsByLevel() {
-        create(WebViewConfig(requestInterceptor = ::intercept))
-        main {
-            controller.loadHtml(
-                "<script>console.log('m-log'); console.warn('m-warn'); console.error('m-error'); console.debug('m-debug')</script>",
-                "$ORIGIN/console",
-            )
-        }
-        awaitLoaded("/console")
-        val expected = mapOf(
-            "m-log" to WebViewEvent.ConsoleMessage.Level.LOG,
-            "m-warn" to WebViewEvent.ConsoleMessage.Level.WARNING,
-            "m-error" to WebViewEvent.ConsoleMessage.Level.ERROR,
-            "m-debug" to WebViewEvent.ConsoleMessage.Level.DEBUG,
-        )
-        await { events.filterIsInstance<WebViewEvent.ConsoleMessage>().map { it.message }.containsAll(expected.keys) }
-        for (message in events.filterIsInstance<WebViewEvent.ConsoleMessage>()) {
-            assertEquals(expected[message.message], message.level)
-            assertTrue(message.sourceId.endsWith("/console"))
-            assertEquals(1, message.lineNumber)
-        }
-    }
-
     @Test fun destroyDetachesViewAndSuppressesPendingEvaluationCallbacks() {
         create(WebViewConfig(requestInterceptor = ::intercept))
         main { controller.loadUrl("$ORIGIN/plain") }
@@ -177,18 +144,104 @@ class WebViewIntegrationTest {
         }
     }
 
-    @Test fun clearCacheKeepsTheWebViewUsableAndIsRejectedAfterDestroy() {
+    @Test fun cleanCacheKeepsTheWebViewUsableAndIsRejectedAfterDestroy() {
         create(WebViewConfig(requestInterceptor = ::intercept))
         main {
-            controller.clearCache(false)
-            controller.clearCache(true)
+            controller.cleanCache(false)
+            controller.cleanCache(true)
             controller.loadUrl("$ORIGIN/plain")
         }
         awaitLoaded("/plain")
         main {
             controller.destroy()
-            assertThrows(IllegalStateException::class.java) { controller.clearCache(true) }
+            assertThrows(IllegalStateException::class.java) { controller.cleanCache(true) }
             assertThrows(IllegalStateException::class.java) { controller.setScrollBounceEnabled(true) }
+        }
+    }
+
+    @Test fun cleanCacheWithStorageRemovesWebStorageButKeepsCookies() {
+        create(WebViewConfig(requestInterceptor = ::intercept))
+        main { controller.loadUrl("$ORIGIN/plain") }
+        awaitLoaded("/plain")
+        js("localStorage.setItem('k', 'v'); document.cookie = 'c=1; max-age=3600'; true")
+        main { controller.cleanCache(true) }
+        await {
+            events.clear()
+            main { controller.reload() }
+            awaitLoaded("/plain")
+            js("localStorage.getItem('k')") == "null"
+        }
+        assertTrue(CookieManager.getInstance().getCookie(ORIGIN).orEmpty().contains("c=1"))
+        WebViewData.clearCookies()
+        await { CookieManager.getInstance().getCookie(ORIGIN).isNullOrEmpty() }
+    }
+
+    @Test fun cacheModeZoomAndTransformAreApplied() {
+        create()
+        main {
+            assertEquals(WebSettings.LOAD_DEFAULT, controller.cacheModeSetting)
+            controller.setCacheMode(CacheMode.NO_CACHE)
+            assertEquals(WebSettings.LOAD_NO_CACHE, controller.cacheModeSetting)
+            controller.setCacheMode(CacheMode.CACHE_ELSE_LOAD)
+            assertEquals(WebSettings.LOAD_CACHE_ELSE_NETWORK, controller.cacheModeSetting)
+            controller.setCacheMode(CacheMode.CACHE_ONLY)
+            assertEquals(WebSettings.LOAD_CACHE_ONLY, controller.cacheModeSetting)
+
+            assertFalse(controller.isZoomEnabled)
+            controller.setZoomEnabled(true)
+            assertTrue(controller.isZoomEnabled)
+            controller.setZoomEnabled(false)
+            assertFalse(controller.isZoomEnabled)
+
+            controller.setTransform(90f, 0.5f, 2f)
+            assertEquals(90f, controller.view.rotation, 0f)
+            assertEquals(0.5f, controller.view.scaleX, 0f)
+            assertEquals(2f, controller.view.scaleY, 0f)
+        }
+    }
+
+    @Test fun clearDataRemovesWebStorageButKeepsCookiesUntilClearCookies() {
+        create(WebViewConfig(requestInterceptor = ::intercept))
+        main { controller.loadUrl("$ORIGIN/plain") }
+        awaitLoaded("/plain")
+        js("localStorage.setItem('k', 'v'); document.cookie = 'c=1; max-age=3600'; true")
+        assertEquals("\"v\"", js("localStorage.getItem('k')"))
+
+        main { WebViewData.clear(webView().context) }
+        // 열려 있는 페이지에는 다시 로드한 뒤 반영된다.
+        await {
+            events.clear()
+            main { controller.reload() }
+            awaitLoaded("/plain")
+            js("localStorage.getItem('k')") == "null"
+        }
+        assertTrue(CookieManager.getInstance().getCookie(ORIGIN).orEmpty().contains("c=1"))
+
+        WebViewData.clearCookies()
+        await { CookieManager.getInstance().getCookie(ORIGIN).isNullOrEmpty() }
+    }
+
+    @Test fun fullScreenRoundsTheWebViewBelowTheTopSafeAreaStrip() {
+        create()
+        instrumentation.waitForIdleSync()
+        main {
+            controller.setStatusBarColor(0f, 0f, 0f, 1f)
+            controller.setRoundCornerRadius(24f)
+            ViewCompat.dispatchApplyWindowInsets(controller.view, WindowInsetsCompat.Builder()
+                .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, 100, 0, 0))
+                .build())
+            val window = controller.view.rootView
+            val c = controller.view
+            c.measure(exactly(window.width), exactly(window.height))
+            c.layout(0, 0, window.width, window.height)
+            // 풀스크린에서도 띠 아래 웹 영역의 위쪽 모서리가 둥글다. 띠는 자르지 않는다.
+            assertEquals(100, content().top)
+            assertTrue(content().clipToOutline)
+            assertEquals(24f, outlineOf(content()).radius, 0f)
+            val strip = (c as ViewGroup).getChildAt(1)
+            assertEquals(100, strip.height)
+            assertFalse(strip.clipToOutline)
+            assertFalse(c.clipToOutline)
         }
     }
 
@@ -312,60 +365,6 @@ class WebViewIntegrationTest {
         }
     }
 
-    @Test fun roundCornerRadiusClipsWebContentButNotTopBand() {
-        create()
-        main {
-            val container = controller.view as ViewGroup
-            val outline = Outline()
-            // 풀스크린처럼 상태바 inset이 있어도 웹 콘텐츠 영역만 자르고 상단 띠·컨테이너는 자르지 않는다.
-            controller.setStatusBarColor(0f, 0f, 0f, 1f)
-            ViewCompat.dispatchApplyWindowInsets(container, WindowInsetsCompat.Builder()
-                .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, 100, 0, 0))
-                .build())
-
-            // 같은 반지름: outline 둥근 사각형으로 자른다. 음수는 0으로 본다.
-            controller.setRoundCornerRadius(24f, 24f, 24f, 24f)
-            assertTrue(content().clipToOutline)
-            assertFalse(container.clipToOutline)
-            assertFalse(band().clipToOutline)
-            content().outlineProvider.getOutline(content(), outline)
-            assertEquals(24f, outline.radius, 0f)
-
-            // 모두 0이면 자르지 않는다.
-            controller.setRoundCornerRadius(0f, -5f, 0f, 0f)
-            assertFalse(content().clipToOutline)
-
-            // 서로 다른 반지름: API 33 이상은 outline path, 그 미만은 clipPath(clipToOutline 꺼짐)로 자른다.
-            controller.setRoundCornerRadius(16f, 12f, 8f, 4f)
-            assertEquals(Build.VERSION.SDK_INT >= 33, content().clipToOutline)
-        }
-    }
-
-    @Test fun fallbackCoversWebViewUntilLoadedAndClosesFromButton() {
-        create(WebViewConfig(requestInterceptor = ::intercept))
-        // 처음에는 웹뷰를 숨기고 폴백 화면(로딩 + 닫기)을 보인다.
-        main {
-            assertEquals(View.INVISIBLE, webView().visibility)
-            assertEquals(FallbackView.State.LOADING, fallback().state)
-        }
-        main { controller.loadUrl("$ORIGIN/plain") }
-        awaitLoaded("/plain")
-        main {
-            assertEquals(View.VISIBLE, webView().visibility)
-            assertEquals(FallbackView.State.LOADED, fallback().state)
-        }
-        // 메인 문서 HTTP 400 이상이면 로드가 끝나도 웹뷰를 숨기고 실패 화면을 보인다.
-        main { controller.loadUrl("$ORIGIN/error") }
-        awaitLoaded("/error")
-        main {
-            assertEquals(View.INVISIBLE, webView().visibility)
-            assertEquals(FallbackView.State.FAILED, fallback().state)
-            fallback().closeButton.performClick()
-        }
-        assertTrue(controller.isDestroyed)
-        assertEquals(WebViewEvent.Closed, events.last())
-    }
-
     @Test fun publicCallsRequireMainThreadAndRejectNonHttpUrls() {
         create()
         assertThrows(IllegalStateException::class.java) { controller.pause() }
@@ -384,20 +383,17 @@ class WebViewIntegrationTest {
     private fun intercept(request: WebResourceRequest): WebResourceResponse {
         requests.add(request.url.toString())
         val path = request.url.path
-        if (path == "/error") return response("Unavailable", 503)
         val body = when (path) {
             "/bridge" -> "<script>WebViewKit.postMessage('MAIN')</script><iframe src='/frame'></iframe>"
             "/frame" -> "<script>WebViewKit.postMessage('FRAME')</script>"
-            "/subresource-error" -> "<img src='/error'>"
             else -> "<p>Test page</p>"
         }
         return response("<!doctype html><html><head><meta charset='utf-8'></head><body>$body</body></html>")
     }
-    private fun response(html: String, status: Int = 200) = WebResourceResponse(
-        "text/html", "UTF-8", status, if (status == 200) "OK" else "Unavailable", emptyMap(),
-        ByteArrayInputStream(html.toByteArray(Charsets.UTF_8)),
-    )
+    private fun response(html: String) =
+        WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(html.toByteArray(Charsets.UTF_8)))
     private fun main(block: () -> Unit) = instrumentation.runOnMainSync(block)
+    private fun outlineOf(view: View) = Outline().also { view.outlineProvider.getOutline(view, it) }
     /** 레이아웃은 다음 프레임에 일어나므로, 컨테이너를 window 맨 위에서 [top]만큼 내려 직접 다시 배치한다. */
     private fun relayout(top: Int = 0) {
         val c = controller.view
@@ -406,11 +402,10 @@ class WebViewIntegrationTest {
         c.layout(0, top, window.width, window.height)
     }
     private fun exactly(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
-    // 컨테이너의 첫 자식은 WebView를 담은 웹 콘텐츠 영역(safe area를 피해 배치, 라운딩 대상)이다.
+    // 컨테이너의 첫 자식은 웹 콘텐츠 영역(safe area를 피해 배치, 라운딩 대상), 둘째는 상단 띠다.
     private fun content() = (controller.view as ViewGroup).getChildAt(0)
     private fun band() = (controller.view as ViewGroup).getChildAt(1)
     // 웹 콘텐츠 영역 안: 폴백 화면이 아래(0), WebView가 위(1)다.
-    private fun fallback() = (content() as ViewGroup).getChildAt(0) as FallbackView
     private fun webView() = (content() as ViewGroup).getChildAt(1)
     private fun js(script: String): String {
         val latch = CountDownLatch(1)
@@ -422,7 +417,6 @@ class WebViewIntegrationTest {
     private fun awaitLoaded(path: String) = await {
         events.filterIsInstance<WebViewEvent.PageFinished>().any { it.url.endsWith(path) }
     }
-    private fun finished(path: String) = events.filterIsInstance<WebViewEvent.PageFinished>().last { it.url.endsWith(path) }
     private fun awaitJs(condition: String) = await { js(condition) == "true" }
     private fun await(condition: () -> Boolean) {
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)

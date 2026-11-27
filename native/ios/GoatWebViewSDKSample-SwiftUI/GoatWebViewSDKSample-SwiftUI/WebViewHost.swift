@@ -10,6 +10,7 @@ struct WebViewHost: UIViewRepresentable {
     let visible: Bool
     let safeArea: SafeAreaPreset
     let scrollBounce: Bool
+    let zoom: Bool
     let cornerRadius: CornerRadiusPreset
     let onCreated: (WebViewPlugin) -> Void
     let onStatus: (String) -> Void
@@ -25,6 +26,7 @@ struct WebViewHost: UIViewRepresentable {
         plugin.delegate = context.coordinator
         plugin.applySafeArea(safeArea)
         plugin.setScrollBounceEnabled(scrollBounce)
+        plugin.setZoomEnabled(zoom)
         plugin.applyCornerRadius(cornerRadius)
         plugin.setVisibility(visible)
         plugin.loadURL(url)

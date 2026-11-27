@@ -20,9 +20,10 @@ private let unitySendMessage: UnitySendMessageFunction? = dlsym(UnsafeMutableRaw
 /// C#이 넘긴 GameObject 이름 하나에 WebViewPlugin 하나를 묶고, delegate 이벤트를 그 GameObject로 보낸다.
 ///
 /// 메시지는 `UnitySendMessage(gameObjectName, 메서드 이름, 이벤트별 필드 JSON)`이다. 메서드 이름과 필드는 Android unity-wrapper와 같다:
-/// OnPageStarted, OnPageFinished, OnLoadingErrorReceived, OnMessageReceived, OnJavaScriptResult, OnConsoleMessage, OnClosed.
+/// OnPageStarted, OnPageFinished, OnLoadingErrorReceived, OnMessageReceived, OnJavaScriptResult, OnConsoleMessage, OnClosed,
+/// OnCacheCleaned.
 /// 웹 콘솔(OnConsoleMessage)은 토큰 등이 포함될 수 있어 기본으로 보내지 않으며 `goatwebview_set_console_message_enabled`로 켠다.
-/// 폴백 화면의 닫기 버튼은 SDK가 직접 해제하고 OnClosed로 알린다.
+/// 폴백 화면의 닫기 버튼은 SDK가 직접 해제하며 Unity에는 보내지 않는다.
 @MainActor
 final class GoatUnityWrapper: WebViewPluginDelegate {
     static let invalidCall = "INVALID_CALL"
@@ -104,7 +105,8 @@ final class GoatUnityWrapper: WebViewPluginDelegate {
         httpErrorStatus = statusCode
     }
 
-    // 폴백 화면의 닫기 버튼으로 SDK가 이미 해제했다. OnClosed로 알리고 이름을 비워 같은 이름으로 다시 만들 수 있게 한다(Android 래퍼와 같음).
+    // 폴백 화면의 닫기 버튼으로 SDK가 이미 해제했다. Unity에는 알리지 않고 이름만 비워 같은 이름으로 다시 만들 수 있게 한다.
+    /// 폴백 화면의 닫기 버튼으로 SDK가 웹뷰를 해제했다. OnClosed로 알리고 이 이름의 래퍼를 지운다(Android 래퍼와 같음).
     func webViewPluginDidClose(_ plugin: WebViewPlugin) {
         GoatUnityWrapper.wrappers.removeValue(forKey: gameObjectName)
         send("OnClosed", [:])
@@ -238,7 +240,9 @@ public func goatwebview_stop_loading(_ gameObjectName: UnsafePointer<CChar>?) {
 /// Android unity-wrapper `setFrame`과 같다. 상단 safe area(상태바·노치)를 뺀 부모 뷰 영역에 대한 비율(0...1)이며,
 /// 원점은 safe area 바로 아래의 좌상단이다. 프레임이 safe area에 닿으면(y == 0) 컨테이너를 부모 맨 위까지 늘려
 /// ContainerView가 겹치는 safe area만큼 비우고 상단 띠를 칠하게 한다(Android 래퍼·네이티브 샘플 Fullscreen과 같은 배치).
-/// Android 래퍼가 LayoutParams를 바꾸듯 컨테이너 frame을 직접 정한다. 결과는 내림하고 음수 크기는 0으로 둔다.
+/// 호출 시점의 부모 크기로 계산하므로 회전 뒤에는 다시 부른다.
+/// Android 래퍼가 LayoutParams를 바꾸듯 컨테이너 위치·크기를 직접 정한다. 결과는 내림하고 음수 크기는 0으로 둔다.
+/// `goatwebview_set_transform`의 회전·확대가 있어도 그 중심이 영역 중심에 오도록 frame 대신 bounds와 center를 쓴다.
 @_cdecl("goatwebview_set_frame")
 public func goatwebview_set_frame(_ gameObjectName: UnsafePointer<CChar>?, _ x: Float, _ y: Float, _ width: Float, _ height: Float) {
     MainActor.assumeIsolated {
@@ -248,55 +252,22 @@ public func goatwebview_set_frame(_ gameObjectName: UnsafePointer<CChar>?, _ x: 
         let safeTop = min(wrapper.parentView.safeAreaInsets.top, bounds.height)
         let available = bounds.height - safeTop
         let touchesTop = y <= 0
-        containerView.frame = CGRect(x: floor(CGFloat(x) * bounds.width),
-                                     y: touchesTop ? 0 : floor(safeTop + CGFloat(y) * available),
-                                     width: floor(max(CGFloat(width) * bounds.width, 0)),
-                                     height: floor(max(CGFloat(height) * available + (touchesTop ? safeTop : 0), 0)))
+        let frame = CGRect(x: floor(CGFloat(x) * bounds.width),
+                           y: touchesTop ? 0 : floor(safeTop + CGFloat(y) * available),
+                           width: floor(max(CGFloat(width) * bounds.width, 0)),
+                           height: floor(max(CGFloat(height) * available + (touchesTop ? safeTop : 0), 0)))
+        containerView.bounds = CGRect(origin: .zero, size: frame.size)
+        containerView.center = CGPoint(x: frame.midX, y: frame.midY)
     }
 }
 
-/// Unity 화면 픽셀을 받아 부모 뷰의 contentScaleFactor로 나눠 pt로 바꾼다(upstream getScale).
-@_cdecl("goatwebview_set_round_corner_radius")
-public func goatwebview_set_round_corner_radius(_ gameObjectName: UnsafePointer<CChar>?, _ topLeft: Float, _ topRight: Float,
-                                                _ bottomLeft: Float, _ bottomRight: Float) {
-    MainActor.assumeIsolated {
-        guard let wrapper = GoatUnityWrapper.wrapper(gameObjectName) else { return }
-        let scale = Float(wrapper.parentView.contentScaleFactor)
-        wrapper.plugin.setRoundCornerRadius(topLeft: topLeft / scale, topRight: topRight / scale,
-                                            bottomLeft: bottomLeft / scale, bottomRight: bottomRight / scale)
-    }
-}
-
-@_cdecl("goatwebview_set_scroll_bounce_enabled")
-public func goatwebview_set_scroll_bounce_enabled(_ gameObjectName: UnsafePointer<CChar>?, _ enabled: Bool) {
-    MainActor.assumeIsolated {
-        GoatUnityWrapper.wrapper(gameObjectName)?.plugin.setScrollBounceEnabled(enabled)
-    }
-}
-
-/// 현재 URL. C#이 반환 문자열을 해제하므로 strdup으로 넘긴다. 웹뷰가 없거나 URL이 없으면 NULL이다.
+/// 현재 URL(Android `getUrl`). C#이 반환 문자열을 해제하므로 strdup으로 넘긴다. 웹뷰가 없거나 URL이 없으면 NULL이다.
 @_cdecl("goatwebview_get_url")
 public func goatwebview_get_url(_ gameObjectName: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
     let url = MainActor.assumeIsolated {
         GoatUnityWrapper.wrapper(gameObjectName)?.plugin.webView?.url?.absoluteString
     }
     return url.flatMap { strdup($0) }
-}
-
-/// 웹뷰 인스턴스 없이 앱의 모든 웹뷰가 공유하는 디스크·메모리 캐시를 비운다(Android clearSharedCache).
-@_cdecl("goatwebview_clear_cache")
-public func goatwebview_clear_cache() {
-    MainActor.assumeIsolated {
-        WebViewCache.clear()
-    }
-}
-
-/// 웹 콘솔 메시지를 OnConsoleMessage로 보낼지 정한다(기본 false). 켠 뒤에 찍힌 메시지부터 보낸다.
-@_cdecl("goatwebview_set_console_message_enabled")
-public func goatwebview_set_console_message_enabled(_ gameObjectName: UnsafePointer<CChar>?, _ enabled: Bool) {
-    MainActor.assumeIsolated {
-        GoatUnityWrapper.wrapper(gameObjectName)?.consoleMessageEnabled = enabled
-    }
 }
 
 @_cdecl("goatwebview_set_visibility")
@@ -322,9 +293,91 @@ public func goatwebview_set_status_bar_color(_ gameObjectName: UnsafePointer<CCh
     }
 }
 
+/// UniWebView SetRoundCornerRadius처럼 Unity 화면 픽셀로 받아 부모 뷰의 contentScaleFactor로 나눠 포인트로 바꾼다.
+/// 0 미만은 0으로 보고, 0인 모서리는 각지게 둔다. 네 모서리에 같은 값을 쓰려면 C#이 같은 값을 네 번 넘긴다.
+@_cdecl("goatwebview_set_round_corner_radius")
+public func goatwebview_set_round_corner_radius(_ gameObjectName: UnsafePointer<CChar>?, _ topLeft: Float, _ topRight: Float, _ bottomLeft: Float, _ bottomRight: Float) {
+    MainActor.assumeIsolated {
+        guard let wrapper = GoatUnityWrapper.wrapper(gameObjectName) else { return }
+        let scale = wrapper.parentView.contentScaleFactor
+        wrapper.plugin.setRoundCornerRadius(topLeft: CGFloat(topLeft) / scale, topRight: CGFloat(topRight) / scale,
+                                            bottomLeft: CGFloat(bottomLeft) / scale, bottomRight: CGFloat(bottomRight) / scale)
+    }
+}
+
 @_cdecl("goatwebview_set_suspended")
 public func goatwebview_set_suspended(_ gameObjectName: UnsafePointer<CChar>?, _ suspended: Bool) {
     MainActor.assumeIsolated {
         GoatUnityWrapper.wrapper(gameObjectName)?.plugin.setSuspended(suspended)
+    }
+}
+
+@_cdecl("goatwebview_set_scroll_bounce_enabled")
+public func goatwebview_set_scroll_bounce_enabled(_ gameObjectName: UnsafePointer<CChar>?, _ enabled: Bool) {
+    MainActor.assumeIsolated {
+        GoatUnityWrapper.wrapper(gameObjectName)?.plugin.setScrollBounceEnabled(enabled)
+    }
+}
+
+/// 웹 콘솔 메시지를 OnConsoleMessage로 보낼지 정한다(기본 false). 켠 뒤에 찍힌 메시지부터 보낸다.
+@_cdecl("goatwebview_set_console_message_enabled")
+public func goatwebview_set_console_message_enabled(_ gameObjectName: UnsafePointer<CChar>?, _ enabled: Bool) {
+    MainActor.assumeIsolated {
+        GoatUnityWrapper.wrapper(gameObjectName)?.consoleMessageEnabled = enabled
+    }
+}
+
+// MARK: - 캐시·줌
+
+/// 0 default, 1 noCache, 2 cacheElseLoad, 3 cacheOnly. 범위를 벗어나면 INVALID_CALL로 알린다(Android와 같다).
+@_cdecl("goatwebview_set_cache_mode")
+public func goatwebview_set_cache_mode(_ gameObjectName: UnsafePointer<CChar>?, _ mode: Int32) {
+    MainActor.assumeIsolated {
+        guard let wrapper = GoatUnityWrapper.wrapper(gameObjectName) else { return }
+        guard let cacheMode = CacheMode(rawValue: Int(mode)) else {
+            wrapper.send("OnLoadingErrorReceived", ["kind": GoatUnityWrapper.invalidCall, "errorCode": -1,
+                                                    "errorMessage": "알 수 없는 캐시 모드입니다: \(mode)", "url": nil])
+            return
+        }
+        wrapper.plugin.setCacheMode(cacheMode)
+    }
+}
+
+/// 앱 공용 리소스 캐시를 비우고 `includeStorage`이면 웹 저장소도 지운다(쿠키 제외). 끝나면 같은 requestId로 OnCacheCleaned를 보낸다.
+@_cdecl("goatwebview_clean_cache")
+public func goatwebview_clean_cache(_ gameObjectName: UnsafePointer<CChar>?, _ requestId: Int32, _ includeStorage: Bool) {
+    MainActor.assumeIsolated {
+        guard let wrapper = GoatUnityWrapper.wrapper(gameObjectName) else { return }
+        let name = wrapper.gameObjectName
+        wrapper.plugin.cleanCache(includeStorage: includeStorage) {
+            // 그사이 해제된 웹뷰에는 보내지 않는다.
+            GoatUnityWrapper.wrappers[name]?.send("OnCacheCleaned", ["requestId": Int(requestId)])
+        }
+    }
+}
+
+/// 페이지 viewport 제한을 넘어 핀치 확대를 허용할지. 기본 false(페이지 viewport를 따름). 바꾸면 웹뷰를 다시 만들고 마지막 페이지를 다시 로드한다.
+@_cdecl("goatwebview_set_zoom_enabled")
+public func goatwebview_set_zoom_enabled(_ gameObjectName: UnsafePointer<CChar>?, _ enabled: Bool) {
+    MainActor.assumeIsolated {
+        GoatUnityWrapper.wrapper(gameObjectName)?.plugin.setZoomEnabled(enabled)
+    }
+}
+
+/// 컨테이너를 중앙 기준으로 회전(도, 시계 방향 +)·확대한다.
+@_cdecl("goatwebview_set_transform")
+public func goatwebview_set_transform(_ gameObjectName: UnsafePointer<CChar>?, _ rotation: Float, _ scaleX: Float, _ scaleY: Float) {
+    MainActor.assumeIsolated {
+        GoatUnityWrapper.wrapper(gameObjectName)?.plugin.setTransform(rotation: CGFloat(rotation), scaleX: CGFloat(scaleX), scaleY: CGFloat(scaleY))
+    }
+}
+
+// MARK: - 데이터 초기화
+
+/// 앱 공용 쿠키를 지운다(Android `UnityWebView.clearCookies`와 같다).
+@_cdecl("goatwebview_clear_cookies")
+public func goatwebview_clear_cookies() {
+    MainActor.assumeIsolated {
+        WebViewPlugin.clearCookies()
     }
 }

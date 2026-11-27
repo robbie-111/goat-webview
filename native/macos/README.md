@@ -57,6 +57,14 @@ C#에서는 `[DllImport("GoatWebView")]`로 부릅니다. 함수 이름과 인�
 
 iOS·Android와 달리 메시지의 출처·프레임을 검사하지 않습니다(upstream 그대로, Editor 전용).
 
+## 샘플 앱
+
+`Sample/GoatWebViewSample.xcodeproj`는 Unity Editor의 `GoatWebViewEditorView`와 같은 방식(화면 밖 WKWebView 스냅샷을 매 프레임 그리고, 마우스·키 입력을 좌표로 넘김)으로 플러그인을 띄우는 macOS 앱입니다. Unity 없이 스크롤바·휠 스크롤 같은 Editor 렌더링 문제를 재현하고 확인할 때 씁니다.
+
+```sh
+xcodebuild -project Sample/GoatWebViewSample.xcodeproj -scheme GoatWebViewSample build
+```
+
 ## 검증
 
 Xcode 27.0에서 universal 빌드와 `nm`으로 `_CWebViewPlugin_*` 34개 내보내기(`_CWebViewPlugin_EvaluateJavaScript` 포함), 바이너리에 `Goat*` 클래스만 있는 것을 확인했습니다. Unity Editor에서의 동작은 C# 작업 전이라 확인하지 않았습니다. 라이선스는 [licenses/unity-webview-LICENSE.txt](licenses/unity-webview-LICENSE.txt)를 참고하세요.

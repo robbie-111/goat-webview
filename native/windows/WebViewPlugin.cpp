@@ -12,6 +12,7 @@
 //   OnLoadingErrorReceived{kind,errorCode,errorMessage,url}, OnMessageReceived{message,origin}.
 // - JavaScript 결과를 OnJavaScriptResult{requestId,result}로 돌려주는 _CWebViewPlugin_EvaluateJavaScript를 더했다.
 // - 웹 콘솔과 잡히지 않은 예외를 OnConsoleMessage{level,message,source,line}로 보낸다.
+// - UniWebView와 같은 캐시 모드(SetCacheMode, NoCache만 지원)와 CleanCache{requestId}를 더했다.
 // - 비트맵은 macOS 번들과 같은 top-down 행 순서다. Unity 텍스처 원점이 좌하단이라 C# GoatWebViewEditorView가 뒤집어 그린다.
 
 #define WIN32_LEAN_AND_MEAN
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <memory>
 #include <atomic>
+#include <functional>
 #include <stdio.h>
 
 #include "WebView2.h"
@@ -228,6 +230,30 @@ static std::string CurrentUrl(ICoreWebView2* wv) {
     return s;
 }
 
+// ClearCookies는 쿠키를 지운다. 개발·테스트용이다.
+static const int kClearCookieKinds = COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES;
+// 웹뷰가 하나도 없을 때 받은 요청. 다음 웹뷰가 만들어지면 지운다.
+static std::atomic<int> s_pendingClearKinds{ 0 };
+
+// STA 스레드에서 부른다. 모든 웹뷰가 같은 사용자 데이터 폴더(기본 프로필)를 쓰므로 한 웹뷰의 프로필에서 지우면 된다.
+// 끝나면 done을 부른다. 설치된 WebView2 Runtime이 이 API를 지원하지 않으면 지우지 않고 바로 done을 부른다.
+static void ClearBrowsingData(ICoreWebView2* wv, int kinds, std::function<void()> done = [] {}) {
+    ComPtr<ICoreWebView2_13> wv13;
+    ComPtr<ICoreWebView2Profile> profile;
+    ComPtr<ICoreWebView2Profile2> profile2;
+    if (!wv || !kinds || FAILED(wv->QueryInterface(IID_PPV_ARGS(&wv13))) || FAILED(wv13->get_Profile(&profile)) || !profile ||
+        FAILED(profile.As(&profile2))) {
+        done();
+        return;
+    }
+    HRESULT hr = profile2->ClearBrowsingData((COREWEBVIEW2_BROWSING_DATA_KINDS)kinds,
+        Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>([done](HRESULT) -> HRESULT {
+            done();
+            return S_OK;
+        }).Get());
+    if (FAILED(hr)) done();
+}
+
 //------------------------------------------------------------------------------
 // PNG stream -> RGBA using WIC
 //------------------------------------------------------------------------------
@@ -294,6 +320,9 @@ enum CustomMsg {
     WM_WEBVIEW_CLEAR_COOKIES,
     WM_WEBVIEW_SEND_MOUSE,
     WM_WEBVIEW_SEND_KEY,
+    WM_WEBVIEW_CLEAR_BROWSING_DATA,
+    WM_WEBVIEW_SET_CACHE_MODE,
+    WM_WEBVIEW_CLEAN_CACHE,
 };
 
 struct MouseEventData {
@@ -313,17 +342,42 @@ struct KeyEventData {
     int keyState;
 };
 
+// Init과 STA 스레드가 함께 쓴다. Init이 기다리기를 포기(타임아웃)해도 늦게 오는 WebView2 콜백이 이 값을 쓰므로
+// shared_ptr로 두 쪽이 쥐고, STA 스레드가 끝나고 Init도 놓으면 해제된다.
 struct CreateParams {
-    WebViewInstance* instance = nullptr;
+    // 생성에 성공하면 Init이 가져가 s_instances에 넣는다. 실패하거나 Init이 포기하면 여기 남아 params와 함께 해제된다.
+    std::unique_ptr<WebViewInstance> instance;
     std::wstring userDataFolder;
     std::wstring userAgent;
     bool transparent = false;
     bool zoom = true;
     int width = 0;
     int height = 0;
+    // 콜백이 Init보다 늦게 SetEvent할 수 있으므로 params가 해제될 때 닫는다.
     HANDLE readyEvent = nullptr;
-    HRESULT createResult = E_PENDING;
+    std::mutex mutex;
+    HRESULT createResult = E_PENDING;  // mutex로 보호
+    bool abandoned = false;            // mutex로 보호. Init이 타임아웃으로 기다리기를 포기했다.
+
+    ~CreateParams() {
+        if (readyEvent) CloseHandle(readyEvent);
+    }
 };
+
+// STA 스레드에서 생성 결과를 Init에 알린다. 실패했거나 Init이 이미 포기했으면 이 웹뷰를 쓸 곳이 없으므로
+// 창을 닫아 COM을 이 스레드에서 해제하고 메시지 루프를 끝낸다(WM_WEBVIEW_DESTROY → WM_DESTROY → PostQuitMessage).
+static void FinishCreate(CreateParams* params, HRESULT result) {
+    bool discard;
+    {
+        std::lock_guard<std::mutex> lk(params->mutex);
+        params->createResult = result;
+        discard = FAILED(result) || params->abandoned;
+    }
+    SetEvent(params->readyEvent);
+    if (discard && params->instance && params->instance->hwnd) {
+        PostMessage(params->instance->hwnd, WM_WEBVIEW_DESTROY, 0, 0);
+    }
+}
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WebViewInstance* inst = (WebViewInstance*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
@@ -332,7 +386,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_CREATE: {
         CREATESTRUCT* cs = (CREATESTRUCT*)lParam;
         CreateParams* params = (CreateParams*)cs->lpCreateParams;
-        SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)params->instance);
+        SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)params->instance.get());
         params->instance->hwnd = hwnd;
 
         // Create WebView2 in same thread (we are on STA)
@@ -360,8 +414,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
                 [params](HRESULT err, ICoreWebView2Environment* e) -> HRESULT {
                     if (FAILED(err)) {
-                        params->createResult = err;
-                        SetEvent(params->readyEvent);
+                        FinishCreate(params, err);
                         return S_OK;
                     }
                     ComPtr<ICoreWebView2Environment> env(e);
@@ -369,19 +422,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     ComPtr<ICoreWebView2Environment3> env3;
                     HRESULT hrQI = e->QueryInterface(IID_PPV_ARGS(&env3));
                     if (FAILED(hrQI) || !env3) {
-                        params->createResult = hrQI;
-                        SetEvent(params->readyEvent);
+                        FinishCreate(params, FAILED(hrQI) ? hrQI : E_NOINTERFACE);
                         return S_OK;
                     }
                     env3->CreateCoreWebView2CompositionController(params->instance->hwnd,
                         Callback<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>(
                             [params](HRESULT err2, ICoreWebView2CompositionController* compCtrl) -> HRESULT {
                                 if (FAILED(err2)) {
-                                    params->createResult = err2;
-                                    SetEvent(params->readyEvent);
+                                    FinishCreate(params, err2);
                                     return S_OK;
                                 }
-                                WebViewInstance* inst = params->instance;
+                                WebViewInstance* inst = params->instance.get();
                                 inst->compositionController = compCtrl;
                                 ComPtr<ICoreWebView2Controller> ctrl;
                                 if (SUCCEEDED(compCtrl->QueryInterface(IID_PPV_ARGS(&ctrl)))) {
@@ -389,12 +440,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     ctrl->get_CoreWebView2(&inst->webview);
                                 }
                                 if (!inst->webview) {
-                                    params->createResult = E_FAIL;
-                                    SetEvent(params->readyEvent);
+                                    FinishCreate(params, E_FAIL);
                                     return S_OK;
                                 }
                                 inst->rectWidth = params->width;
                                 inst->rectHeight = params->height;
+                                ClearBrowsingData(inst->webview.Get(), s_pendingClearKinds.exchange(0));
 
                                 ComPtr<ICoreWebView2Settings> settings;
                                 inst->webview->get_Settings(&settings);
@@ -557,8 +608,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     inst->controller->put_IsVisible(TRUE);
                                 }
 
-                                params->createResult = S_OK;
-                                SetEvent(params->readyEvent);
+                                FinishCreate(params, S_OK);
                                 return S_OK;
                             }).Get());
                     return S_OK;
@@ -671,6 +721,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_WEBVIEW_RELOAD:
         if (inst && inst->webview) inst->webview->Reload();
         return 0;
+    case WM_WEBVIEW_CLEAR_BROWSING_DATA:
+        if (inst) ClearBrowsingData(inst->webview.Get(), (int)wParam);
+        return 0;
+    case WM_WEBVIEW_SET_CACHE_MODE: {
+        // WebView2에는 요청별 캐시 정책이 없어 NoCache(1)만 DevTools로 캐시를 끄고, 나머지는 기본 동작이다.
+        if (inst && inst->webview) {
+            auto ignore = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+                [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; });
+            inst->webview->CallDevToolsProtocolMethod(L"Network.enable", L"{}", ignore.Get());
+            inst->webview->CallDevToolsProtocolMethod(L"Network.setCacheDisabled",
+                wParam == 1 ? L"{\"cacheDisabled\":true}" : L"{\"cacheDisabled\":false}", ignore.Get());
+        }
+        return 0;
+    }
+    case WM_WEBVIEW_CLEAN_CACHE: {
+        // 모든 웹뷰가 공유하는 디스크 캐시를, lParam이면 웹 저장소까지 지운다(쿠키 제외). 끝나면 OnCacheCleaned를 보낸다.
+        int requestId = (int)wParam;
+        int kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE | (lParam ? COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE : 0);
+        if (inst) {
+            ClearBrowsingData(inst->webview.Get(), kinds, [inst, requestId]() {
+                PushEvent(inst, "OnCacheCleaned", "\"requestId\":" + std::to_string(requestId));
+            });
+        }
+        return 0;
+    }
     case WM_WEBVIEW_CAPTURE: {
         if (!inst || !inst->webview) {
             if (inst && inst->captureDoneEvent) SetEvent(inst->captureDoneEvent);
@@ -798,7 +873,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 // Run message loop until WebView2 is created (used in Init)
 static DWORD WINAPI STAThreadProc(LPVOID param) {
-    CreateParams* params = (CreateParams*)param;
+    // Init이 넘긴 shared_ptr 사본. 스레드가 끝날 때까지 params(와 아직 Init이 가져가지 않은 인스턴스)를 살려 둔다.
+    std::unique_ptr<std::shared_ptr<CreateParams>> holder((std::shared_ptr<CreateParams>*)param);
+    CreateParams* params = holder->get();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     WNDCLASSEXW wc = {};
@@ -814,8 +891,8 @@ static DWORD WINAPI STAThreadProc(LPVOID param) {
         0, 0, params->width > 0 ? params->width : 640, params->height > 0 ? params->height : 480,
         nullptr, nullptr, wc.hInstance, params);
     if (!hwnd) {
-        params->createResult = E_FAIL;
-        SetEvent(params->readyEvent);
+        FinishCreate(params, E_FAIL);
+        holder.reset();
         CoUninitialize();
         return 1;
     }
@@ -834,6 +911,8 @@ static DWORD WINAPI STAThreadProc(LPVOID param) {
     }
 
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    // Init이 가져가지 않은 인스턴스(실패·포기)는 COM을 해제하기 전에 이 스레드에서 지운다.
+    holder.reset();
     CoUninitialize();
     return 0;
 }
@@ -889,45 +968,51 @@ __declspec(dllexport) void* _CWebViewPlugin_Init(
     (void)separated;
     if (!gameObject) return nullptr;
 
-    auto inst = std::make_unique<WebViewInstance>();
-    inst->rectWidth = width > 0 ? width : 640;
-    inst->rectHeight = height > 0 ? height : 480;
-    inst->captureDoneEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-
-    CreateParams params;
-    params.instance = inst.get();
-    params.width = inst->rectWidth;
-    params.height = inst->rectHeight;
-    params.zoom = zoom;
-    params.readyEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    auto params = std::make_shared<CreateParams>();
+    params->instance = std::make_unique<WebViewInstance>();
+    WebViewInstance* raw = params->instance.get();
+    raw->rectWidth = width > 0 ? width : 640;
+    raw->rectHeight = height > 0 ? height : 480;
+    raw->captureDoneEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    params->width = raw->rectWidth;
+    params->height = raw->rectHeight;
+    params->zoom = zoom;
+    params->readyEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     if (ua && ua[0]) {
         int n = MultiByteToWideChar(CP_UTF8, 0, ua, -1, nullptr, 0);
-        params.userAgent.resize(n);
-        MultiByteToWideChar(CP_UTF8, 0, ua, -1, &params.userAgent[0], n);
+        params->userAgent.resize(n);
+        MultiByteToWideChar(CP_UTF8, 0, ua, -1, &params->userAgent[0], n);
     }
 
-    HANDLE thread = CreateThread(nullptr, 0, STAThreadProc, &params, 0, nullptr);
+    // STA 스레드가 끝날 때까지 params를 쥐도록 사본을 넘긴다. 스레드를 못 만들면 여기서 되돌린다.
+    auto threadParams = new std::shared_ptr<CreateParams>(params);
+    HANDLE thread = CreateThread(nullptr, 0, STAThreadProc, threadParams, 0, nullptr);
     if (!thread) {
-        CloseHandle(params.readyEvent);
+        delete threadParams;
         return nullptr;
     }
-    // Reduce from 30s to 10s so slow/failed WebView2 init does not freeze the app as long
-    const DWORD kInitTimeoutMs = 10000;
-    WaitForSingleObject(params.readyEvent, kInitTimeoutMs);
-    CloseHandle(params.readyEvent);
-
-    if (params.createResult != S_OK) {
-        WaitForSingleObject(thread, 5000);
-        CloseHandle(thread);
-        return nullptr;
-    }
-
-    // STA thread is now running its message loop; we keep it alive
+    // STA 스레드는 웹뷰가 해제될 때까지 메시지 루프를 돈다. 핸들은 필요 없다.
     CloseHandle(thread);
 
-    WebViewInstance* raw = inst.get();
+    // Reduce from 30s to 10s so slow/failed WebView2 init does not freeze the app as long
+    const DWORD kInitTimeoutMs = 10000;
+    WaitForSingleObject(params->readyEvent, kInitTimeoutMs);
+
+    // 성공했으면 인스턴스를 가져온다. 아직 끝나지 않았으면 포기를 표시하고, 늦게 끝나는 STA 스레드가 스스로 정리한다.
+    // 실패는 FinishCreate가 이미 창을 닫도록 했다. 어느 쪽이든 params는 STA 스레드가 끝날 때 해제된다.
+    std::unique_ptr<WebViewInstance> created;
+    {
+        std::lock_guard<std::mutex> lk(params->mutex);
+        if (params->createResult == S_OK) {
+            created = std::move(params->instance);
+        } else if (params->createResult == E_PENDING) {
+            params->abandoned = true;
+        }
+    }
+    if (!created) return nullptr;
+
     std::lock_guard<std::mutex> lk(s_instancesMutex);
-    s_instances.push_back(std::move(inst));
+    s_instances.push_back(std::move(created));
     return raw;
 }
 
@@ -1140,10 +1225,31 @@ __declspec(dllexport) void _CWebViewPlugin_ClearCookie(const char* url, const ch
     (void)name;
 }
 
+// 살아 있는 웹뷰가 있으면 그 STA 스레드에서 지우고, 없으면 다음 웹뷰가 만들어질 때 지운다.
+static void RequestClearBrowsingData(int kinds) {
+    std::lock_guard<std::mutex> lk(s_instancesMutex);
+    for (auto& inst : s_instances) {
+        if (!inst->destroying && inst->hwnd) {
+            PostMessage(inst->hwnd, WM_WEBVIEW_CLEAR_BROWSING_DATA, (WPARAM)kinds, 0);
+            return;
+        }
+    }
+    s_pendingClearKinds |= kinds;
+}
+
 __declspec(dllexport) void _CWebViewPlugin_ClearCookies(void) {
+    RequestClearBrowsingData(kClearCookieKinds);
 }
 
 __declspec(dllexport) void _CWebViewPlugin_SaveCookies(void) {
+}
+
+__declspec(dllexport) void _CWebViewPlugin_SetCacheMode(void* instance, int mode) {
+    PostToInstance((WebViewInstance*)instance, WM_WEBVIEW_SET_CACHE_MODE, (WPARAM)mode, 0);
+}
+
+__declspec(dllexport) void _CWebViewPlugin_CleanCache(void* instance, int requestId, bool includeStorage) {
+    PostToInstance((WebViewInstance*)instance, WM_WEBVIEW_CLEAN_CACHE, (WPARAM)requestId, includeStorage ? 1 : 0);
 }
 
 __declspec(dllexport) void _CWebViewPlugin_GetCookies(void* instance, const char* url) {

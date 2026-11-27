@@ -9,8 +9,9 @@ import android.widget.FrameLayout
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.unity3d.player.UnityPlayer
+import com.goatwebview.sdk.CacheMode
 import com.goatwebview.sdk.FallbackTheme
-import com.goatwebview.sdk.WebViewCache
+import com.goatwebview.sdk.WebViewData
 import com.goatwebview.sdk.WebViewConfig
 import com.goatwebview.sdk.WebViewController
 import com.goatwebview.sdk.WebViewEvent
@@ -26,8 +27,8 @@ import kotlin.math.roundToInt
  * OnMessageBridgeUnavailable, OnConsoleMessage, OnClosed(폴백 화면의 닫기 버튼으로 코어가 웹뷰를 해제함).
  * 웹 콘솔 로그(OnConsoleMessage)는 토큰 등이 포함될 수 있어 기본으로 보내지 않으며 [setConsoleMessageEnabled]로 켠다.
  * 탐색 상태는 UniWebView처럼 이벤트 없이 [canGoBack], [canGoForward], [getUrl]로 조회한다.
- * 오버스크롤은 [setScrollBounceEnabled](기본 켜짐), 캐시는 [clearCache]로 정한다.
- * 웹뷰를 만들기 전에는 static [clearSharedCache]로 앱 공용 캐시를 비운다.
+ * 오버스크롤은 [setScrollBounceEnabled](기본 켜짐), 캐시는 [setCacheMode]·[cleanCache](완료 시 OnCacheCleaned),
+ * 줌은 [setZoomEnabled](기본 꺼짐)·[setTransform]으로 정한다. static [clearCookies]는 웹뷰 없이 앱 공용 쿠키를 지운다.
  * UnitySendMessage는 이름으로 GameObject를 찾으므로 C#은 웹뷰마다 고유한 이름의 GameObject를 넘긴다.
  * 메시지 브리지는 [setAllowedMessageOrigins]로 출처를 정하기 전까지 없다.
  * 공개 메서드는 어느 스레드에서 호출해도 되며 호출 순서대로 메인 스레드에서 실행된다.
@@ -102,19 +103,44 @@ class UnityWebView internal constructor(
         consoleMessageEnabled = enabled
     }
 
-    /** 앱의 모든 웹뷰가 공유하는 캐시를 비운다. [includeDiskFiles]가 false면 메모리 캐시만 비운다. */
-    fun clearCache(includeDiskFiles: Boolean) = withController { it.clearCache(includeDiskFiles) }
+    /** 요청에 캐시를 쓰는 방식. 0 DEFAULT, 1 NO_CACHE, 2 CACHE_ELSE_LOAD, 3 CACHE_ONLY. 범위를 벗어나면 INVALID_CALL로 알린다. */
+    fun setCacheMode(mode: Int) = withController {
+        it.setCacheMode(CacheMode.entries.getOrNull(mode) ?: throw IllegalArgumentException("알 수 없는 캐시 모드입니다: $mode"))
+    }
+
+    /**
+     * 앱의 모든 웹뷰가 공유하는 리소스 캐시를 비우고, [includeStorage]면 웹 저장소도 지운다(쿠키 제외).
+     * 끝나면 같은 [requestId]로 OnCacheCleaned를 보낸다.
+     */
+    fun cleanCache(requestId: Int, includeStorage: Boolean) = withController {
+        it.cleanCache(includeStorage)
+        sendMessage("OnCacheCleaned", "requestId" to requestId)
+    }
+
+    fun setZoomEnabled(enabled: Boolean) = withController { it.setZoomEnabled(enabled) }
+
+    /** 컨테이너를 중앙 기준으로 회전(도, 시계 방향 +)·확대한다. */
+    fun setTransform(rotation: Float, scaleX: Float, scaleY: Float) = withController { it.setTransform(rotation, scaleX, scaleY) }
 
     /** 폴백 화면 테마. 0 LIGHT(기본), 1 DARK, 2 SYSTEM. 범위를 벗어나면 INVALID_CALL로 알린다. */
     fun setFallbackTheme(theme: Int) = withController {
         it.setFallbackTheme(FallbackTheme.entries.getOrNull(theme) ?: throw IllegalArgumentException("알 수 없는 폴백 테마입니다: $theme"))
     }
 
-    fun setStatusBarColor(r: Float, g: Float, b: Float, a: Float) = withController { it.setStatusBarColor(r, g, b, a) }
+    fun setStatusBarColor(r: Float, g: Float, b: Float, a: Float) = withController {
+        Log.d(LOG_TAG, "setStatusBarColor($r, $g, $b, $a) gameObject=$gameObjectName")
+        it.setStatusBarColor(r, g, b, a)
+    }
 
-    /** 네 모서리 반지름(px). C#은 Unity 화면 픽셀을 기기 픽셀로 바꿔 넘긴다. */
+    /**
+     * 웹뷰 컨테이너의 모서리를 둥글게 자른다(UniWebView SetRoundCornerRadius). 값은 Unity 화면 픽셀이며 Android 픽셀과 같아 그대로 넘긴다.
+     * 0 미만은 0으로 보고, 0인 모서리는 각지게 둔다.
+     */
     fun setRoundCornerRadius(topLeft: Float, topRight: Float, bottomLeft: Float, bottomRight: Float) =
         withController { it.setRoundCornerRadius(topLeft, topRight, bottomLeft, bottomRight) }
+
+    /** 네 모서리에 같은 반경(Unity 화면 픽셀)을 쓴다. */
+    fun setRoundCornerRadius(radius: Float) = withController { it.setRoundCornerRadius(radius) }
 
     /**
      * 상단 safe area(상태바·컷아웃)를 뺀 콘텐츠 영역에 대한 비율(0..1)로 위치와 크기를 정한다.
@@ -217,19 +243,13 @@ class UnityWebView internal constructor(
         """.trimIndent()
         private const val LOG_TAG = "GoatWebView"
 
-        /**
-         * 웹뷰 인스턴스 없이 앱의 모든 웹뷰가 공유하는 메모리·디스크 캐시를 비운다. 어느 스레드에서 호출해도 된다.
-         * 이벤트를 받을 GameObject가 없으므로 실패는 logcat에만 남긴다.
-         */
+        /** 앱의 모든 웹뷰가 공유하는 쿠키를 지운다. 어느 스레드에서 호출해도 된다. */
         @JvmStatic
-        fun clearSharedCache() {
-            val activity = UnityPlayer.currentActivity
-            Handler(Looper.getMainLooper()).post {
-                try {
-                    WebViewCache.clear(activity)
-                } catch (e: RuntimeException) {
-                    Log.e(LOG_TAG, "웹뷰 캐시를 초기화하지 못했습니다.", e)
-                }
+        fun clearCookies() {
+            try {
+                WebViewData.clearCookies()
+            } catch (e: RuntimeException) {
+                Log.e(LOG_TAG, "웹뷰 쿠키를 지우지 못했습니다.", e)
             }
         }
     }

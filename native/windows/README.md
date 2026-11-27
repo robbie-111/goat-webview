@@ -4,7 +4,7 @@ Unity Editor(Windows)에서 웹뷰를 확인하기 위한 WebView2 네이티브 
 [gree/unity-webview](https://github.com/gree/unity-webview)의 `plugins/Windows`를 거의 그대로 가져왔으며, 바꾼 것은 아래 두 가지뿐입니다.
 
 - `GetMessage` 메시지 이름을 Android·iOS의 UnitySendMessage 메서드 이름에 맞췄습니다.
-- DLL 이름을 `GoatWebViewPlugin.dll`로 바꿨습니다(gree `WebView.dll`, 그리고 asmdef가 만드는 관리 어셈블리 `GoatWebView.dll`과 충돌 방지).
+- DLL 이름을 `GoatWebViewPlugin.dll`로 바꿨습니다(gree `WebView.dll`, 그리고 asmdef가 만드는 관리 어셈블리 `Goat.WebView.dll`과 충돌 방지).
 
 ## 동작 방식
 

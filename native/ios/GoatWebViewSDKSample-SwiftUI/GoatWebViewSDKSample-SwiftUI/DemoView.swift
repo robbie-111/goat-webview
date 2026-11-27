@@ -31,7 +31,7 @@ enum CornerRadiusPreset: String, CaseIterable, Identifiable {
 
     var id: Self { self }
 
-    var radii: (topLeft: Float, topRight: Float, bottomLeft: Float, bottomRight: Float) {
+    var radii: (topLeft: CGFloat, topRight: CGFloat, bottomLeft: CGFloat, bottomRight: CGFloat) {
         switch self {
         case .off: return (0, 0, 0, 0)
         case .r12: return (12, 12, 12, 12)
@@ -63,6 +63,7 @@ struct DemoView: View {
     @State private var input = startURL
     @State private var safeArea = SafeAreaPreset.black
     @State private var scrollBounce = true
+    @State private var zoom = false
     @State private var cornerRadius = CornerRadiusPreset.off
     // 팝업은 safe area와 겹치지 않을 만큼 마진을 준다. 바깥에는 배경을 두지 않아 창 배경이 그대로 보인다.
     @State private var popup = false
@@ -85,6 +86,7 @@ struct DemoView: View {
                     visible: showing,
                     safeArea: safeArea,
                     scrollBounce: scrollBounce,
+                    zoom: zoom,
                     cornerRadius: cornerRadius,
                     onCreated: { plugin = $0 },
                     onStatus: { status = $0 },
@@ -121,6 +123,8 @@ struct DemoView: View {
                 .onChange(of: safeArea) { plugin?.applySafeArea($0) }
                 Toggle("Scroll bounce", isOn: $scrollBounce)
                     .onChange(of: scrollBounce) { plugin?.setScrollBounceEnabled($0) }
+                Toggle("Zoom (pinch)", isOn: $zoom)
+                    .onChange(of: zoom) { plugin?.setZoomEnabled($0) }
                 Text("Corner radius")
                 Picker("Corner radius", selection: $cornerRadius) {
                     ForEach(CornerRadiusPreset.allCases) { preset in
@@ -207,7 +211,7 @@ struct DemoView: View {
     }
 
     private func clearCache() {
-        WebViewCache.clear {
+        WebViewPlugin.clearCache {
             status = "캐시를 비웠습니다."
         }
     }

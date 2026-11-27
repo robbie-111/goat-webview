@@ -24,9 +24,12 @@
 //   delegate와 호스트가 넘기는 parentView로 바꿨다.
 // - 메시지 수신에 메인 프레임·허용 출처 검사를, 로드 전후에 네이티브 폴백 화면을, 상단 safe area 띠를 추가했다.
 // - 서버 리다이렉트도 로드 시작으로 알린다.
-// - 스크롤 바운스 설정과 웹 콘솔 메시지 전달(Android webview-sdk와 같은 기능)을 추가했다.
+// - Android와 맞춰 스크롤 바운스 설정, 리소스 캐시 초기화, 모서리 반경, 웹 콘솔 메시지 전달을 추가했다.
+// - UniWebView와 맞춰 캐시 모드, 줌 허용(ignoresViewportScaleLimits), 회전·확대 변환을 추가했다.
 
+import PhotosUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 // MARK: - WebViewPlugin
@@ -48,6 +51,7 @@ public final class WebViewPlugin: NSObject {
     private(set) var containerView: ContainerView?
     private(set) var fallbackView: FallbackView?
     private var navigationHandler: NavigationHandler?
+    private var filePickerHandler: FilePickerHandler?
     private var allowedOrigins: Set<String>?
     // 지금 메인 프레임 탐색을 실패로 봤는지(HTTP 오류, 로드 실패). 켜져 있으면 로드가 끝나도
     // 웹뷰를 드러내지 않고, 다음 탐색이 시작되면 끈다.
@@ -59,6 +63,16 @@ public final class WebViewPlugin: NSObject {
     private let httpErrorItems = NSMapTable<WKBackForwardListItem, NSNumber>.weakToStrongObjects()
     // 마지막으로 delegate에 넘긴 메시지의 출처. Unity 래퍼가 OnMessageReceived의 origin으로 쓴다.
     private(set) var lastMessageOrigin = ""
+    // loadURL 요청의 캐시 정책
+    private(set) var cacheMode = CacheMode.default
+    // 페이지 viewport 제한을 무시하고 확대를 허용하는지(setZoomEnabled). 기본은 꺼짐이며 꺼지면 페이지 viewport를 따른다.
+    private(set) var zoomEnabled = false
+    // 마지막 로드 요청. 줌 설정을 바꿔 웹뷰를 다시 만들 때 같은 페이지를 다시 로드한다.
+    private enum LoadRequest {
+        case url(String)
+        case html(String, baseURL: String?)
+    }
+    private var lastLoad: LoadRequest?
 
     /// - Parameters:
     ///   - parentView: 웹뷰를 붙일 뷰 (upstream에서는 Unity GL 뷰 컨트롤러의 view)
@@ -88,18 +102,11 @@ public final class WebViewPlugin: NSObject {
             self?.close()
         }
 
-        let webView = WKWebView(frame: containerView.contentView.bounds, configuration: configuration)
-        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        webView.isHidden = true
-        // cf. https://rick38yip.medium.com/wkwebview-weird-spacing-issue-in-ios-13-54a4fc686f72
-        webView.scrollView.contentInsetAdjustmentBehavior = .never
-#if DEBUG
-        if #available(iOS 16.4, *) {
-            webView.isInspectable = true
-        }
-#endif
         let navigationHandler = NavigationHandler(plugin: self)
-        webView.navigationDelegate = navigationHandler
+        // <input type="file">을 iOS 18.4+에서 시스템 메뉴 없이 사진 보관함으로 바로 연다.
+        let filePickerHandler = FilePickerHandler()
+        let webView = WebViewPlugin.makeWebView(frame: containerView.contentView.bounds, configuration: configuration,
+                                                navigationHandler: navigationHandler, filePickerHandler: filePickerHandler)
 
         // 폴백 화면과 웹뷰는 웹 콘텐츠 영역에 겹쳐 두고 autoresizing으로 채운다.
         containerView.contentView.addSubview(fallbackView)
@@ -110,6 +117,25 @@ public final class WebViewPlugin: NSObject {
         self.containerView = containerView
         self.fallbackView = fallbackView
         self.navigationHandler = navigationHandler
+        self.filePickerHandler = filePickerHandler
+    }
+
+    // 처음 만들 때와 줌 설정을 바꿔 다시 만들 때 같은 설정으로 WKWebView를 만든다. 로드가 끝나야 드러나므로 숨겨 둔다.
+    private static func makeWebView(frame: CGRect, configuration: WKWebViewConfiguration,
+                                    navigationHandler: NavigationHandler, filePickerHandler: FilePickerHandler) -> WKWebView {
+        let webView = WKWebView(frame: frame, configuration: configuration)
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.isHidden = true
+        // cf. https://rick38yip.medium.com/wkwebview-weird-spacing-issue-in-ios-13-54a4fc686f72
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+#if DEBUG
+        if #available(iOS 16.4, *) {
+            webView.isInspectable = true
+        }
+#endif
+        webView.navigationDelegate = navigationHandler
+        webView.uiDelegate = filePickerHandler
+        return webView
     }
 
     // Swift 5 언어 모드의 deinit은 메인 액터 밖에서 돌므로 뷰 정리는 메인 액터에서 한다.
@@ -148,7 +174,7 @@ public final class WebViewPlugin: NSObject {
             source: WebViewPlugin.bridgeScript(allowedOrigins: allowedOrigins),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true))
-        // 웹 콘솔은 Android onConsoleMessage처럼 iframe 것도 받는다. 보낼지는 호스트가 정한다.
+        // 웹 콘솔은 Android onConsoleMessage처럼 iframe 것도 받는다. 전송 여부는 네이티브가 정하므로 스크립트는 항상 설치한다.
         controller.addUserScript(WKUserScript(
             source: WebViewPlugin.consoleScript(),
             injectionTime: .atDocumentStart,
@@ -164,7 +190,8 @@ public final class WebViewPlugin: NSObject {
             fail(with: WebViewPluginError.invalidURL(url))
             return
         }
-        webView.load(URLRequest(url: requestURL))
+        lastLoad = .url(url)
+        webView.load(URLRequest(url: requestURL, cachePolicy: cacheMode.cachePolicy))
     }
 
     /// `baseURL`을 주면 상대 경로와 메시지 출처 판정에 쓴다. http(s)만 받는다.
@@ -178,6 +205,7 @@ public final class WebViewPlugin: NSObject {
             }
             base = url
         }
+        lastLoad = .html(html, baseURL: baseURL)
         webView.loadHTMLString(html, baseURL: base)
     }
 
@@ -220,20 +248,6 @@ public final class WebViewPlugin: NSObject {
 
     // MARK: - Layout
 
-    /// 웹 콘텐츠 영역(safe area를 피해 폴백 화면·웹뷰가 놓인 사각형) 네 모서리의 반지름을 pt로 정한다. 음수는 0으로 보고, 모두 0이면 자르지 않는다.
-    /// 상단 띠와 컨테이너는 자르지 않으므로 풀스크린에서도 상태바 아래 웹 모서리가 둥글게 보인다.
-    /// 풀스크린의 아래 모서리는 웹이 홈 인디케이터 뒤까지 채우므로 물리 화면 모서리와 겹친다.
-    /// Android `setRoundCornerRadius(topLeft, topRight, bottomLeft, bottomRight)`(px)와 같은 원시 타입 시그니처다.
-    public func setRoundCornerRadius(topLeft: Float, topRight: Float, bottomLeft: Float, bottomRight: Float) {
-        containerView?.cornerRadii = .init(topLeft: CGFloat(max(topLeft, 0)), topRight: CGFloat(max(topRight, 0)),
-                                           bottomLeft: CGFloat(max(bottomLeft, 0)), bottomRight: CGFloat(max(bottomRight, 0)))
-    }
-
-    /// 스크롤 끝에서 튕기는 효과를 켜거나 끈다. 기본은 켜짐(WKWebView 기본)이다.
-    public func setScrollBounceEnabled(_ enabled: Bool) {
-        webView?.scrollView.bounces = enabled
-    }
-
     public func setVisibility(_ visible: Bool) {
         containerView?.isHidden = !visible
     }
@@ -247,9 +261,109 @@ public final class WebViewPlugin: NSObject {
             : UIColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(a))
     }
 
+    /// 상단 띠 아래 콘텐츠(폴백 화면, 웹뷰)의 모서리를 둥글게 자른다. 띠는 자르지 않는다. UniWebView의 SetRoundCornerRadius에 대응한다.
+    /// 풀스크린에서도 띠 아래 웹 영역의 위쪽 모서리가 둥글게 보이며, 팝업처럼 safe area와 겹치지 않으면 컨테이너 모서리와 같다.
+    /// 단위는 포인트이며 0 미만(NaN 포함)은 0으로 본다. 0인 모서리는 각지게 두고, 반경은 콘텐츠 짧은 변의 절반을 넘지 않는다.
+    public func setRoundCornerRadius(topLeft: CGFloat, topRight: CGFloat, bottomLeft: CGFloat, bottomRight: CGFloat) {
+        func clamped(_ value: CGFloat) -> CGFloat {
+            value.isNaN ? 0 : max(value, 0)
+        }
+        containerView?.cornerRadii = ContainerView.CornerRadii(
+            topLeft: clamped(topLeft), topRight: clamped(topRight),
+            bottomLeft: clamped(bottomLeft), bottomRight: clamped(bottomRight))
+    }
+
+    /// 네 모서리에 같은 반경(포인트)을 쓴다.
+    public func setRoundCornerRadius(_ radius: CGFloat) {
+        setRoundCornerRadius(topLeft: radius, topRight: radius, bottomLeft: radius, bottomRight: radius)
+    }
+
     /// 미디어 재생을 멈추거나 다시 시작한다 (upstream SetSuspended).
     public func setSuspended(_ suspended: Bool) {
         webView?.setAllMediaPlaybackSuspended(suspended)
+    }
+
+    /// 사용자가 페이지 viewport 제한(`user-scalable=no`, `maximum-scale`)을 넘어 핀치로 확대할 수 있는지(UniWebView SetZoomEnabled).
+    /// 기본은 꺼짐이며, 꺼져 있으면 페이지 viewport를 따른다(페이지가 허용하면 확대된다). viewport meta는 바꾸지 않는다.
+    /// WKWebView의 `ignoresViewportScaleLimits`는 만들 때만 정할 수 있어, 값이 바뀌면 웹뷰를 같은 설정으로 다시 만들고
+    /// 마지막으로 로드한 페이지를 다시 로드한다(방문 기록은 사라진다). 그래서 로드 전에 부르는 것이 좋다.
+    public func setZoomEnabled(_ enabled: Bool) {
+        guard enabled != zoomEnabled, let old = webView, let containerView, let navigationHandler, let filePickerHandler else { return }
+        zoomEnabled = enabled
+        // 복사본이지만 userContentController(메시지 핸들러, user script)는 같은 인스턴스를 쓴다.
+        let configuration = old.configuration
+        configuration.ignoresViewportScaleLimits = enabled
+        let replacement = WebViewPlugin.makeWebView(frame: old.frame, configuration: configuration,
+                                                    navigationHandler: navigationHandler, filePickerHandler: filePickerHandler)
+        replacement.scrollView.bounces = old.scrollView.bounces
+        old.navigationDelegate = nil
+        old.uiDelegate = nil
+        old.stopLoading()
+        containerView.contentView.insertSubview(replacement, aboveSubview: old)
+        old.removeFromSuperview()
+        webView = replacement
+        switch lastLoad {
+        case .url(let url): loadURL(url)
+        case .html(let html, let baseURL): loadHTML(html, baseURL: baseURL)
+        case nil: break
+        }
+    }
+
+    /// 컨테이너를 중앙 기준으로 회전·확대한다(UniWebView SetTransform). 페이지 내용이 아니라 뷰 자체를 바꾸며 터치 판정도 함께 바뀐다.
+    /// `rotation`은 도 단위이고 양수가 시계 방향, 배율 1은 원래 크기다. 위치·크기는 그대로 두고 그 중심을 기준으로 바꾼다.
+    public func setTransform(rotation: CGFloat, scaleX: CGFloat, scaleY: CGFloat) {
+        containerView?.transform = CGAffineTransform(rotationAngle: rotation * .pi / 180).scaledBy(x: scaleX, y: scaleY)
+    }
+
+    /// 콘텐츠 끝에서 튕기는 스크롤 효과를 켜고 끈다. 기본은 켜짐(iOS 기본 동작)이며 Android `setScrollBounceEnabled`와 같다.
+    public func setScrollBounceEnabled(_ enabled: Bool) {
+        webView?.scrollView.bounces = enabled
+    }
+
+    // MARK: - Cache
+
+    /// `loadURL` 요청의 캐시 사용 방식. 기본 `.default`. 다음 `loadURL`부터 적용된다.
+    public func setCacheMode(_ mode: CacheMode) {
+        cacheMode = mode
+    }
+
+    /// 앱의 모든 웹뷰가 함께 쓰는 메모리·디스크 리소스 캐시를 비운다(UniWebView CleanCache).
+    /// `includeStorage`이면 웹 저장소(localStorage, IndexedDB 등)도 지운다. 쿠키는 지우지 않는다.
+    public func cleanCache(includeStorage: Bool = false, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        if includeStorage {
+            WebViewPlugin.clearData(completion: completion)
+        } else {
+            WebViewPlugin.clearCache(includeDiskFiles: true, completion: completion)
+        }
+    }
+
+    /// 기본 데이터 저장소의 리소스 캐시를 비운다. 메모리 캐시는 항상, `includeDiskFiles`이면 디스크 캐시도 비운다.
+    /// 쿠키와 웹 저장소(localStorage 등)는 그대로 둔다(Android `WebViewCache.clear`와 같다).
+    /// 웹뷰를 만들기 전에도 부를 수 있으며, 다 지우면 메인 스레드에서 `completion`을 부른다.
+    public static func clearCache(includeDiskFiles: Bool = true, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        var types: Set<String> = [WKWebsiteDataTypeMemoryCache]
+        if includeDiskFiles {
+            types.insert(WKWebsiteDataTypeDiskCache)
+        }
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
+            completion?()
+        }
+    }
+
+    /// 기본 데이터 저장소에서 쿠키를 뺀 모든 웹 데이터(리소스 캐시, localStorage, IndexedDB 등)를 지운다. 개발·테스트용이다.
+    /// 웹뷰를 만들기 전에도 부를 수 있으며, 열려 있는 웹뷰에는 다시 로드한 뒤 반영된다.
+    public static func clearData(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let types = WKWebsiteDataStore.allWebsiteDataTypes().subtracting([WKWebsiteDataTypeCookies])
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
+            completion?()
+        }
+    }
+
+    /// 기본 데이터 저장소의 쿠키를 모두 지운다. 개발·테스트용이다.
+    public static func clearCookies(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeCookies], modifiedSince: .distantPast) {
+            completion?()
+        }
     }
 
     // MARK: - Dispose
@@ -261,6 +375,7 @@ public final class WebViewPlugin: NSObject {
         webView = nil
         webView0.stopLoading()
         webView0.navigationDelegate = nil
+        webView0.uiDelegate = nil
         webView0.configuration.userContentController.removeScriptMessageHandler(forName: WebViewPlugin.messageHandlerName)
         webView0.configuration.userContentController.removeScriptMessageHandler(forName: WebViewPlugin.consoleHandlerName)
         webView0.configuration.userContentController.removeAllUserScripts()
@@ -268,6 +383,9 @@ public final class WebViewPlugin: NSObject {
         containerView = nil
         fallbackView = nil
         navigationHandler = nil
+        // 사진 보관함이 열려 있으면 닫고 취소로 끝낸다.
+        filePickerHandler?.cancel()
+        filePickerHandler = nil
         delegate = nil
     }
 
@@ -452,5 +570,111 @@ private final class NavigationHandler: NSObject, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         plugin?.webContentProcessDidTerminate()
+    }
+}
+
+// MARK: - FilePickerHandler
+
+// <input type="file">을 누르면 WKWebView는 사진 보관함·사진 또는 비디오 찍기·파일 선택 메뉴를 띄운다.
+// iOS 18.4부터 공개된 runOpenPanel을 구현해 메뉴 없이 사진 보관함(PHPicker)을 바로 연다.
+// 그 미만에서는 이 메서드가 불리지 않아 시스템 메뉴가 그대로 뜬다.
+// 공개 API로는 accept 값을 알 수 없어 사진과 영상만 고를 수 있다.
+@MainActor
+private final class FilePickerHandler: NSObject, WKUIDelegate, PHPickerViewControllerDelegate {
+    private var completionHandler: (([URL]?) -> Void)?
+    private weak var picker: PHPickerViewController?
+
+    @available(iOS 18.4, *)
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void) {
+        // 이전 요청이 남아 있으면 취소로 끝낸다.
+        finish(nil)
+        guard let presenter = Self.topViewController(of: webView) else {
+            completionHandler(nil)
+            return
+        }
+        var configuration = PHPickerConfiguration()
+        configuration.filter = .any(of: [.images, .videos])
+        configuration.selectionLimit = parameters.allowsMultipleSelection ? 0 : 1
+        // 서버 호환을 위해 HEIC는 JPEG, HEVC는 H.264로 받는다.
+        configuration.preferredAssetRepresentationMode = .compatible
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        self.completionHandler = completionHandler
+        self.picker = picker
+        presenter.present(picker, animated: true)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard !results.isEmpty else {
+            finish(nil)
+            return
+        }
+        Self.copyFiles(from: results) { [weak self] urls in
+            self?.finish(urls.isEmpty ? nil : urls)
+        }
+    }
+
+    // 웹뷰를 해제할 때 부른다.
+    func cancel() {
+        picker?.dismiss(animated: false)
+        finish(nil)
+    }
+
+    // 완료 핸들러는 정확히 한 번만 부른다.
+    private func finish(_ urls: [URL]?) {
+        guard let handler = completionHandler else { return }
+        completionHandler = nil
+        picker = nil
+        handler(urls)
+    }
+
+    // PHPicker가 넘긴 임시 파일은 콜백이 끝나면 지워지므로 앱 임시 폴더로 복사한다.
+    // 폼 제출 때까지 필요하므로 바로 지우지 않고 시스템의 임시 폴더 정리에 맡긴다. 선택 순서를 유지한다.
+    private static func copyFiles(from results: [PHPickerResult], completion: @escaping @MainActor ([URL]) -> Void) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("goat_webview_uploads", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var copied = [Int: URL]()
+        for (index, result) in results.enumerated() {
+            let provider = result.itemProvider
+            let type: UTType = provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) ? .movie : .image
+            guard provider.hasItemConformingToTypeIdentifier(type.identifier) else { continue }
+            group.enter()
+            provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
+                defer { group.leave() }
+                guard let url else { return }
+                // 같은 이름 파일이 여러 개일 수 있어 항목마다 하위 폴더를 둔다.
+                let folder = directory.appendingPathComponent(String(index), isDirectory: true)
+                let destination = folder.appendingPathComponent(url.lastPathComponent)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try FileManager.default.copyItem(at: url, to: destination)
+                    lock.lock()
+                    copied[index] = destination
+                    lock.unlock()
+                } catch {
+                    return
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            let urls = copied.keys.sorted().compactMap { copied[$0] }
+            MainActor.assumeIsolated {
+                completion(urls)
+            }
+        }
+    }
+
+    private static func topViewController(of view: UIView) -> UIViewController? {
+        var top = view.window?.rootViewController
+        while let presented = top?.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
     }
 }

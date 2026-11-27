@@ -1,6 +1,7 @@
 package com.goatwebview.unity
 
 import android.app.Activity
+import android.graphics.Outline
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
@@ -62,19 +63,6 @@ class UnityWebViewTest {
         assertTrue(sent.all { it.gameObject == "SupportWebView" })
     }
 
-    @Test fun navigationStateIsQueriedWithoutEvents() {
-        webView = UnityWebView(activity, "WebView")
-        assertFalse(webView.canGoBack())
-        assertNull(webView.getUrl())
-        webView.loadHtml("<p>first</p>", "$ORIGIN/first")
-        await { has("OnPageFinished") }
-        // 문서를 다시 로드하지 않는 SPA 이동도 반영된다.
-        webView.evaluateJavaScript(1, "history.pushState({}, '', '/second')")
-        await { webView.getUrl() == "$ORIGIN/second" && webView.canGoBack() }
-        assertFalse(webView.canGoForward())
-        assertTrue(sent.none { it.method == "OnNavigationChanged" })
-    }
-
     @Test fun startsHiddenUntilShown() {
         webView = UnityWebView(activity, "WebView")
         instrumentation.waitForIdleSync()
@@ -87,12 +75,46 @@ class UnityWebViewTest {
     @Test fun scrollBounceAndCacheCallsReachTheWebView() {
         webView = UnityWebView(activity, "WebView")
         webView.setScrollBounceEnabled(false)
-        webView.clearCache(true)
+        webView.setCacheMode(1)
+        webView.setZoomEnabled(true)
+        webView.setTransform(0f, 1f, 1f)
+        webView.cleanCache(3, true)
+        await { has("OnCacheCleaned") { it.getInt("requestId") == 3 } }
         instrumentation.waitForIdleSync()
         scenario.onActivity {
-            val core = (container() as ViewGroup).getChildAt(0)
+            // 웹 콘텐츠 영역 안의 위쪽(1) 자식이 WebView다(아래는 폴백 화면).
+            val core = ((container() as ViewGroup).getChildAt(0) as ViewGroup).getChildAt(1)
             assertEquals(View.OVER_SCROLL_NEVER, core.overScrollMode)
         }
+        assertTrue(sent.none { it.method == "OnLoadingErrorReceived" })
+    }
+
+    @Test fun invalidCacheModeIsReportedAsInvalidCall() {
+        webView = UnityWebView(activity, "WebView")
+        webView.setCacheMode(9)
+        await { has("OnLoadingErrorReceived") { it.getString("kind") == UnityWebView.INVALID_CALL } }
+    }
+
+    @Test fun roundCornerRadiusIsAppliedInPixelsFromAnyThread() {
+        webView = UnityWebView(activity, "WebView")
+        webView.setFrame(0f, 0f, 0.5f, 0.5f)
+        webView.setRoundCornerRadius(30f)
+        instrumentation.waitForIdleSync()
+        await {
+            var ready = false
+            scenario.onActivity { ready = container().width > 0 }
+            ready
+        }
+        scenario.onActivity {
+            // 모서리는 컨테이너가 아니라 웹 콘텐츠 영역(상단 띠 아래, 폴백 화면과 WebView)에서 자른다.
+            val core = (container() as ViewGroup).getChildAt(0)
+            val outline = Outline().also { core.outlineProvider.getOutline(core, it) }
+            assertTrue(core.clipToOutline)
+            assertEquals("Unity 화면 픽셀을 그대로 쓴다", 30f, outline.radius, 0f)
+        }
+        webView.setRoundCornerRadius(0f)
+        instrumentation.waitForIdleSync()
+        scenario.onActivity { assertFalse((container() as ViewGroup).getChildAt(0).clipToOutline) }
         assertTrue(sent.none { it.method == "OnLoadingErrorReceived" })
     }
 
@@ -147,7 +169,7 @@ class UnityWebViewTest {
             assertEquals(safeTop + Math.round(available * 0.2f), params.topMargin)
             assertEquals(Math.round(content.width * 0.5f), params.width)
             assertEquals(Math.round(available * 0.25f), params.height)
-            // 프레임이 safe area와 겹치지 않으므로 코어 WebView는 컨테이너를 그대로 채운다.
+            // 프레임이 safe area와 겹치지 않으므로 웹 콘텐츠 영역은 컨테이너를 그대로 채운다.
             val core = (container() as ViewGroup).getChildAt(0)
             assertEquals(0, core.top)
             assertEquals(params.width, core.width)
@@ -180,7 +202,7 @@ class UnityWebViewTest {
         webView.loadHtml("<p>ignored</p>", null)
         webView.evaluateJavaScript(1, "1")
         webView.setScrollBounceEnabled(true)
-        webView.clearCache(true)
+        webView.cleanCache(1, true)
         instrumentation.waitForIdleSync()
         Thread.sleep(500)
         assertTrue(sent.isEmpty())

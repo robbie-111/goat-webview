@@ -3,13 +3,13 @@ import UIKit
 // MARK: - ContainerView
 
 /// 폴백 화면과 웹뷰를 겹쳐 담는 컨테이너. `setVisibility`와 Unity 래퍼의 `goatwebview_set_frame`은 이 뷰에 적용한다.
-/// 위쪽 safe area(상태바·노치) 중 컨테이너와 겹치는 부분은 항상 비우고, 상단 띠를 켜면 그 영역을 칠한다.
+/// 위쪽 safe area(상태바·노치) 중 컨테이너와 겹치는 부분은 띠 색과 상관없이 항상 비우고, 상단 띠를 켜면 그 영역을 칠한다.
 /// 좌우 safe area는 노치 쪽만 피하고 반대쪽은 채우며(Android가 컷아웃만 피하는 것과 같음), 아래(홈 인디케이터) 뒤는 폴백 화면과 웹뷰가 채운다.
-/// safe area와 겹치지 않는 팝업형 컨테이너는 inset이 0이므로 줄이지 않는다(Android webview-sdk와 같음).
+/// safe area와 겹치지 않는 팝업형 컨테이너는 inset이 0이므로 줄이지 않는다(Android webview-sdk, goat와 같음).
 /// 폴백 화면과 웹뷰는 `contentView`(웹 콘텐츠 영역)에 담는다. `cornerRadii`를 주면 `contentView`만 둥글게 자르고
 /// 상단 띠와 컨테이너는 자르지 않으므로, 풀스크린에서도 상태바 아래 웹 모서리가 둥글게 보인다.
 final class ContainerView: UIView {
-    /// 네 모서리 반지름(pt). 모두 0이면 자르지 않는다.
+    /// 모서리별 반경(pt). 0이면 각진 모서리다.
     struct CornerRadii: Equatable {
         var topLeft: CGFloat = 0
         var topRight: CGFloat = 0
@@ -27,14 +27,15 @@ final class ContainerView: UIView {
     private let cornerMaskLayer = CAShapeLayer()
 
     var cornerRadii = CornerRadii() {
-        didSet { setNeedsLayout() }
+        didSet {
+            setNeedsLayout()
+        }
     }
 
     var statusBarColor: UIColor? {
         didSet {
             statusBarView.backgroundColor = statusBarColor
             statusBarView.isHidden = statusBarColor == nil
-            setNeedsLayout()
         }
     }
 
@@ -61,10 +62,9 @@ final class ContainerView: UIView {
         let top = min(insets.top, bounds.height)
         let side = ContainerView.sideInsets(insets, orientation: window?.windowScene?.interfaceOrientation ?? .unknown)
         statusBarView.frame = CGRect(x: 0, y: 0, width: bounds.width, height: top)
-        let contentFrame = CGRect(x: side.left, y: top,
-                                  width: max(bounds.width - side.left - side.right, 0),
-                                  height: bounds.height - top)
-        contentView.frame = contentFrame
+        contentView.frame = CGRect(x: side.left, y: top,
+                                   width: max(bounds.width - side.left - side.right, 0),
+                                   height: bounds.height - top)
         updateCornerMask()
     }
 
@@ -84,7 +84,7 @@ final class ContainerView: UIView {
         let contentLayer = contentView.layer
         if radii.isUniform {
             contentLayer.mask = nil
-            contentLayer.cornerRadius = radii.topLeft
+            contentLayer.cornerRadius = min(radii.topLeft, min(contentView.bounds.width, contentView.bounds.height) / 2)
             contentLayer.masksToBounds = radii.topLeft > 0
             return
         }
@@ -99,25 +99,27 @@ final class ContainerView: UIView {
         contentLayer.mask = cornerMaskLayer
     }
 
+    /// 모서리마다 반경이 다른 사각형. 반경은 짧은 변의 절반을 넘지 않는다.
     static func roundedPath(in rect: CGRect, radii: CornerRadii) -> UIBezierPath {
-        // 이웃한 두 반지름의 합이 변 길이를 넘지 않도록 줄인다.
         let limit = min(rect.width, rect.height) / 2
-        let tl = min(radii.topLeft, limit), tr = min(radii.topRight, limit)
-        let bl = min(radii.bottomLeft, limit), br = min(radii.bottomRight, limit)
+        let topLeft = min(radii.topLeft, limit)
+        let topRight = min(radii.topRight, limit)
+        let bottomLeft = min(radii.bottomLeft, limit)
+        let bottomRight = min(radii.bottomRight, limit)
         let path = UIBezierPath()
-        path.move(to: CGPoint(x: rect.minX + tl, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX - tr, y: rect.minY))
-        path.addArc(withCenter: CGPoint(x: rect.maxX - tr, y: rect.minY + tr), radius: tr,
+        path.move(to: CGPoint(x: rect.minX + topLeft, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - topRight, y: rect.minY))
+        path.addArc(withCenter: CGPoint(x: rect.maxX - topRight, y: rect.minY + topRight), radius: topRight,
                     startAngle: -.pi / 2, endAngle: 0, clockwise: true)
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - br))
-        path.addArc(withCenter: CGPoint(x: rect.maxX - br, y: rect.maxY - br), radius: br,
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - bottomRight))
+        path.addArc(withCenter: CGPoint(x: rect.maxX - bottomRight, y: rect.maxY - bottomRight), radius: bottomRight,
                     startAngle: 0, endAngle: .pi / 2, clockwise: true)
-        path.addLine(to: CGPoint(x: rect.minX + bl, y: rect.maxY))
-        path.addArc(withCenter: CGPoint(x: rect.minX + bl, y: rect.maxY - bl), radius: bl,
+        path.addLine(to: CGPoint(x: rect.minX + bottomLeft, y: rect.maxY))
+        path.addArc(withCenter: CGPoint(x: rect.minX + bottomLeft, y: rect.maxY - bottomLeft), radius: bottomLeft,
                     startAngle: .pi / 2, endAngle: .pi, clockwise: true)
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + tl))
-        path.addArc(withCenter: CGPoint(x: rect.minX + tl, y: rect.minY + tl), radius: tl,
-                    startAngle: .pi, endAngle: .pi * 3 / 2, clockwise: true)
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + topLeft))
+        path.addArc(withCenter: CGPoint(x: rect.minX + topLeft, y: rect.minY + topLeft), radius: topLeft,
+                    startAngle: .pi, endAngle: 3 * .pi / 2, clockwise: true)
         path.close()
         return path
     }

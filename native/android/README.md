@@ -34,7 +34,7 @@ export ANDROID_HOME="/path/to/Android/sdk"
 - 프리셋과 스위치는 웹뷰가 있으면 즉시 적용하고, 웹뷰를 만들 때도 적용합니다. 상단 색 **Off**는 `setStatusBarColor`를 호출하지 않으므로 SDK 기본값(상태바 영역을 투명하게 비우고 그 아래부터 웹뷰)이 됩니다. 이미 색을 적용한 웹뷰에는 다음 Load부터 반영됩니다.
 - **Corner radius**는 웹 콘텐츠 영역(safe area를 피해 웹뷰가 놓인 사각형) 네 모서리를 둥글게 자릅니다. Off(0), 12, 24, Mixed(위쪽 두 모서리만 24, 바텀시트 모양) 프리셋이며 값은 dp입니다. SDK는 px를 받으므로 샘플이 density를 곱해 넘깁니다(iOS 샘플은 같은 값을 pt로 넘깁니다). 상단 띠는 자르지 않으므로 Fullscreen에서도 상태바 아래 웹 모서리가 둥글게 보입니다. Fullscreen의 아래 모서리는 웹이 제스처 핸들 뒤까지 채우면 물리 화면 모서리와 겹칩니다.
 - **Display**는 웹뷰를 화면 전체(Fullscreen) 또는 설정 화면 위에 좌우 24dp·상하 96dp 마진을 둔 팝업(Popup)으로 엽니다. 설정 화면은 두 모드 모두 웹뷰 아래에 남으므로, 웹뷰가 비운 상단 safe area(Top safe area color Off)에는 Fullscreen에서도 Popup처럼 설정 화면이 보입니다. Popup은 바깥 설정 화면을 조작할 수 있어, 상단 색·바운스·캐시를 바꾸면 떠 있는 웹뷰에 바로 반영됩니다. 팝업은 safe area와 겹치지 않으므로 상단 띠 없이 웹뷰가 팝업을 그대로 채웁니다.
-- **Clear Cache**는 웹뷰가 있으면 `clearCache(true)`, 없으면 `WebViewCache.clear(context)`를 호출합니다.
+- **Clear Cache**는 웹뷰가 있으면 `cleanCache(includeStorage = false)`, 없으면 `WebViewData.clear(context)`를 호출합니다. **Zoom (pinch)**는 `setZoomEnabled`를 호출합니다.
 - 화면 아래 상태 문구에는 `PageStarted`, `PageFinished`(HTTP 상태 포함), `LoadingErrorReceived`, 캐시 결과를 표시합니다.
 
 ## 프로젝트 구성
@@ -47,7 +47,9 @@ native/android/
 │   └── src/
 │       ├── main/kotlin/com/goatwebview/sdk/
 │       │   ├── WebViewController.kt
-│       │   ├── WebViewCache.kt
+│       │   ├── CacheMode.kt
+│       │   ├── FileChooserFragment.kt
+│       │   ├── WebViewData.kt
 │       │   ├── WebViewConfig.kt
 │       │   └── WebViewEvent.kt
 │       ├── test/                     # 설정 유효성 검사
@@ -74,8 +76,10 @@ native/android/
 - 이벤트(`WebViewEvent`) 이름은 UniWebView 이벤트에서 `On`을 뺀 것입니다. `PageStarted`, `PageFinished(url, statusCode)`, `LoadingErrorReceived`(네트워크·렌더러), `MessageReceived`, `NavigationChanged`, `MessageBridgeUnavailable`, `Closed`(폴백 화면 닫기 버튼으로 해제됨)가 있습니다. 메인 문서의 HTTP 오류는 별도 이벤트 없이 `PageFinished.statusCode`로 전달합니다.
 - **폴백 화면**(iOS와 같음): 웹 콘텐츠 영역 안에서 WebView 아래에 깔리는 네이티브 화면입니다(가운데 로딩 표시 또는 경고 아이콘, 오른쪽 위 48dp 닫기 버튼). WebView는 처음에 숨겨져 있고 메인 문서 로드가 실패 없이 끝나면(`onPageFinished`) 드러나 폴백을 덮습니다. 메인 문서의 네트워크 오류나 HTTP 400 이상이면 로드가 끝나도 WebView를 숨기고 실패 화면을 보이며, 다음 탐색이 시작되면 풀립니다. 한 번 보인 뒤의 탐색 중에는 이전 페이지를 계속 보여 줍니다. 닫기 버튼은 SDK가 웹뷰를 `destroy`한 뒤 `Closed`를 보냅니다. iOS와 달리 뒤로·앞으로 캐시에서 복원한 HTTP 오류 문서는 다시 실패로 판단하지 않습니다.
 - 폴백 화면 색은 호스트 테마와 무관하게 `setFallbackTheme(FallbackTheme)`로 정합니다. `LIGHT`(기본)·`DARK`·`SYSTEM`이며 iOS 시스템 색(`systemBackground`·`label`·`secondaryLabel`)과 같은 값을 씁니다. `SYSTEM`은 시스템 야간 모드를 따르고 실행 중 전환도 반영합니다. Unity 래퍼는 `setFallbackTheme(int)`(0 LIGHT, 1 DARK, 2 SYSTEM, 범위 밖이면 `INVALID_CALL`)입니다.
-- `setScrollBounceEnabled(enabled)`는 오버스크롤 효과를 켜고 끕니다(기본 켜짐, Android 기본 동작). `clearCache(includeDiskFiles)`는 앱의 모든 WebView가 공유하는 리소스 캐시를 비웁니다. 웹뷰를 만들기 전에는 `WebViewCache.clear(context)`를 씁니다.
-- `setRoundCornerRadius(topLeft, topRight, bottomLeft, bottomRight)`(px)는 웹 콘텐츠 영역(WebView를 담아 safe area를 피해 배치한 내부 뷰) 네 모서리를 둥글게 자릅니다. 상단 safe area 띠와 바깥 컨테이너는 자르지 않으므로 풀스크린에서도 상태바 아래 웹 모서리가 보입니다. 음수는 0, 모두 0이면 자르지 않습니다. 네 값이 같으면 outline 둥근 사각형, 다르면 API 33 이상은 outline path, 그 미만은 `clipPath`(가장자리 안티앨리어싱 없음)로 자릅니다. iOS와 같은 원시 타입 시그니처입니다(iOS는 pt).
+- `setScrollBounceEnabled(enabled)`는 오버스크롤 효과를 켜고 끕니다(기본 켜짐, Android 기본 동작). `setCacheMode(CacheMode)`는 요청 캐시 방식(`DEFAULT`·`NO_CACHE`·`CACHE_ELSE_LOAD`·`CACHE_ONLY`)을 정하고, `cleanCache(includeStorage)`는 앱의 모든 WebView가 공유하는 리소스 캐시를(`includeStorage`면 웹 저장소도, 쿠키 제외) 비웁니다. 웹뷰가 없을 때는 `WebViewData.clear(context)`, 쿠키는 `WebViewData.clearCookies()`를 씁니다.
+- `setZoomEnabled(enabled)`는 핀치 줌을 켭니다(기본 꺼짐, 확대 버튼은 숨김). `setTransform(rotation, scaleX, scaleY)`는 컨테이너를 중앙 기준으로 회전·확대합니다.
+- 파일 첨부(`<input type="file">`)는 `FileChooserFragment`가 갤러리(사진·동영상)만 엽니다. 호스트 Activity가 없으면 선택을 막고, `destroy` 때 대기 중인 선택을 취소합니다. R8 보존 규칙은 `consumer-rules.pro`로 AAR에 들어 있습니다.
+- `setRoundCornerRadius(topLeft, topRight, bottomLeft, bottomRight)`, `setRoundCornerRadius(radius)`(px)는 웹 콘텐츠 영역(폴백 화면·WebView를 담아 safe area를 피해 배치한 내부 뷰) 모서리를 둥글게 자릅니다. 상단 safe area 띠와 바깥 컨테이너는 자르지 않으므로 풀스크린에서도 상태바 아래 웹 모서리가 보입니다. 음수·NaN은 0, 반경은 짧은 변의 절반을 넘지 않습니다. 네 값이 같으면 outline 둥근 사각형, 다르면 API 33 이상은 outline path, 그 미만은 `clipPath`(가장자리 안티앨리어싱 없음)로 자릅니다. iOS와 같은 원시 타입 시그니처입니다(iOS는 pt).
 - 웹 콘솔 로그(iframe·잡히지 않은 예외 포함)는 `ConsoleMessage(level, message, sourceId, lineNumber)` 이벤트로만 보냅니다. `level`은 `DEBUG`·`LOG`·`WARNING`·`ERROR`(TIP은 `LOG`)입니다. 토큰 등이 포함될 수 있어 SDK는 logcat에 직접 출력하지 않으며(WebView 기본 chromium 출력도 막음) 출력 여부는 호스트가 정합니다.
 
 `unity-wrapper`는 `webview-sdk`를 참조하며, `webview-sdk`는 Unity를 알지 못합니다. Unity `classes.jar`는 `compileOnly`로만 참조하므로 AAR에 포함되지 않습니다. 기기 테스트는 UnitySendMessage 대신 전송 내용을 받아 Unity 없이 실행합니다.
@@ -97,7 +101,7 @@ native/android/
 
 - 탐색 상태는 UniWebView처럼 이벤트 없이 `canGoBack()`, `canGoForward()`, `getUrl()`로 조회합니다. WebView는 UI 스레드에서만 접근할 수 있으므로 래퍼가 코어 `NavigationChanged`의 마지막 값을 보관하고, Unity 스레드에서 바로 반환합니다. `pushState` 같은 문서 내 이동도 반영됩니다.
 - UnitySendMessage는 이름으로 GameObject를 찾으므로 이름은 씬에서 고유해야 하고 생성 후 바꾸지 않습니다.
-- `setScrollBounceEnabled(bool)`, `clearCache(bool includeDiskFiles)`, `setRoundCornerRadius(tl, tr, bl, br)`(px)는 코어의 같은 메서드를 호출합니다. 웹뷰가 없을 때는 `UnityWebView.clearSharedCache()`(static, 어느 스레드에서나 호출 가능)로 앱 공용 캐시를 비웁니다. 이벤트를 받을 GameObject가 없으므로 실패는 logcat에만 남습니다.
+- `setScrollBounceEnabled(bool)`, `setZoomEnabled(bool)`, `setTransform(rotation, scaleX, scaleY)`, `setRoundCornerRadius(tl, tr, bl, br)`(px)는 코어의 같은 메서드를 호출합니다. `setCacheMode(int)`(0..3, 범위 밖이면 `INVALID_CALL`), `cleanCache(requestId, includeStorage)`(끝나면 `OnCacheCleaned`)도 있습니다. 웹뷰 없이 쿠키를 지울 때는 `UnityWebView.clearCookies()`(static, 어느 스레드에서나 호출 가능)를 씁니다. 실패는 logcat에만 남습니다.
 - 폴백 화면 닫기 버튼으로 코어가 웹뷰를 해제하면(`Closed`) `OnClosed`를 보내고 이후 호출은 무시합니다(iOS 래퍼와 같음).
 - 웹 콘솔 로그는 웹뷰마다 `setConsoleMessageEnabled(bool)`(기본 false, 어느 스레드에서나 바로 반영)로 켠 경우에만 `OnConsoleMessage`로 보냅니다.
 - 페이지가 iOS와 같은 `window.Unity.call(message)`로 보낼 수 있도록 허용 출처의 메인 프레임에 코어 `WebViewKit.postMessage`를 감싸는 문서 시작 스크립트를 설치합니다.

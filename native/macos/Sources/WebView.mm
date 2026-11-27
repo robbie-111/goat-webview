@@ -22,7 +22,10 @@
 // 수정됨: gree/unity-webview plugins/Mac/Sources/WebView.mm(5604a7d)을 goat-webview용으로 옮긴 파일이다(Unity Editor 전용).
 // - 이벤트 이름과 JSON을 iOS·Android Unity 래퍼(UniWebView 이름)에 맞췄다.
 // - JavaScript 결과를 돌려주는 _CWebViewPlugin_EvaluateJavaScript를 더했다.
+// - UniWebView와 같은 캐시 모드(SetCacheMode)와 CleanCache를 더했다.
 // - upstream 번들과 같은 Editor에 함께 로드돼도 겹치지 않도록 Objective-C 클래스 이름 앞에 Goat를 붙였다.
+// - 스냅샷 비트맵에 빠지는 macOS 스크롤바를 숨기고, 항상 보이고 끌 수 있는 DOM 스크롤 막대로 대신한다.
+// - 휠 이벤트에 넘겨받은 좌표를 넣어 커서 아래 요소(안쪽 overflow 등)가 스크롤되게 했다.
 
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
@@ -109,6 +112,7 @@ static BOOL s_useMetal;
     NSTimeInterval lastClickTime0; // timestamp of the last mouse down (for double-click detection)
     NSPoint lastClickPos0;         // position of the last mouse down (for double-click detection)
     NSInteger httpErrorStatus;     // 이번 탐색의 메인 문서 HTTP 오류 상태. OnPageFinished의 statusCode로 보낸다
+    NSURLRequestCachePolicy cachePolicy; // loadURL 요청의 캐시 정책(SetCacheMode). 0은 UseProtocolCachePolicy다
 }
 @end
 
@@ -291,6 +295,111 @@ window.Unity = { \
         WKUserScript *script = [[WKUserScript alloc] initWithSource:str injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO];
         [controller addUserScript:script];
     }
+    // 비트맵은 takeSnapshot이 문서 내용만 다시 그린 것이라 macOS 스크롤바가 빠지고, 레거시 스크롤바면 그 칸이 빈 띠로 남는다.
+    // 네이티브 스크롤바를 숨기고, 화면에 보이는 스크롤 요소의 DOM 막대를 항상 그려 끌어서 스크롤할 수 있게 한다.
+    {
+        NSString *str =
+        @"(function() {\n"
+        @"    if (window.__goatScrollIndicatorInstalled)\n"
+        @"        return;\n"
+        @"    window.__goatScrollIndicatorInstalled = true;\n"
+        @"    if (document.documentElement) {\n"
+        @"        var style = document.createElement('style');\n"
+        @"        style.textContent = '*{scrollbar-width:none !important}::-webkit-scrollbar{display:none !important}';\n"
+        @"        document.documentElement.appendChild(style);\n"
+        @"    }\n"
+        @"    var host = null, bar = null, target = null, last = null, drag = null;\n"
+        @"    function rootElement() {\n"
+        @"        return document.scrollingElement || document.documentElement;\n"
+        @"    }\n"
+        @"    function canScroll(el) {\n"
+        @"        return !!el && el.isConnected && el.scrollHeight > el.clientHeight;\n"
+        @"    }\n"
+        @"    function trackOf(el) {\n"
+        @"        if (el === rootElement())\n"
+        @"            return { top: 0, right: el.clientWidth, height: el.clientHeight };\n"
+        @"        var rect = el.getBoundingClientRect();\n"
+        @"        return { top: rect.top + el.clientTop, right: rect.left + el.clientLeft + el.clientWidth, height: el.clientHeight };\n"
+        @"    }\n"
+        @"    function scrollableAt(x, y) {\n"
+        @"        for (var el = document.elementFromPoint(x, y); el && el !== document.body && el !== document.documentElement; el = el.parentElement) {\n"
+        @"            var overflowY = getComputedStyle(el).overflowY;\n"
+        @"            if ((overflowY === 'auto' || overflowY === 'scroll') && canScroll(el))\n"
+        @"                return el;\n"
+        @"        }\n"
+        @"        return canScroll(rootElement()) ? rootElement() : null;\n"
+        @"    }\n"
+        @"    function isShown(el) {\n"
+        @"        if (!canScroll(el))\n"
+        @"            return false;\n"
+        @"        var track = trackOf(el);\n"
+        @"        return scrollableAt(track.right - 20, track.top + track.height / 2) === el;\n"
+        @"    }\n"
+        @"    function place() {\n"
+        @"        var track = trackOf(target);\n"
+        @"        var length = track.height - 4;\n"
+        @"        var thumb = Math.max(24, length * target.clientHeight / target.scrollHeight);\n"
+        @"        var ratio = target.scrollTop / (target.scrollHeight - target.clientHeight);\n"
+        @"        bar.style.left = (track.right - 12) + 'px';\n"
+        @"        bar.style.top = (track.top + 2 + (length - thumb) * Math.min(Math.max(ratio, 0), 1)) + 'px';\n"
+        @"        bar.style.height = thumb + 'px';\n"
+        @"        return length - thumb;\n"
+        @"    }\n"
+        @"    function ensureBar() {\n"
+        @"        if (bar)\n"
+        @"            return;\n"
+        @"        host = document.createElement('goat-scroll-indicator');\n"
+        @"        host.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';\n"
+        @"        bar = document.createElement('div');\n"
+        @"        bar.style.cssText = 'position:fixed;box-sizing:border-box;width:12px;border:3px solid transparent;border-radius:6px;'\n"
+        @"            + 'background:rgba(0,0,0,0.45);background-clip:padding-box;box-shadow:inset 0 0 0 1px rgba(255,255,255,0.5);'\n"
+        @"            + 'pointer-events:auto;';\n"
+        @"        bar.addEventListener('mousedown', function(event) {\n"
+        @"            if (!canScroll(target))\n"
+        @"                return;\n"
+        @"            event.preventDefault();\n"
+        @"            event.stopPropagation();\n"
+        @"            last = target;\n"
+        @"            drag = { el: target, y: event.clientY, scrollTop: target.scrollTop,\n"
+        @"                     scale: (target.scrollHeight - target.clientHeight) / Math.max(1, place()) };\n"
+        @"        });\n"
+        @"        bar.addEventListener('click', function(event) { event.stopPropagation(); });\n"
+        @"        host.attachShadow({ mode: 'closed' }).appendChild(bar);\n"
+        @"        document.documentElement.appendChild(host);\n"
+        @"    }\n"
+        @"    function update() {\n"
+        @"        if (!drag)\n"
+        @"            target = isShown(last) ? last : scrollableAt(window.innerWidth / 2, window.innerHeight / 2);\n"
+        @"        if (!canScroll(target)) {\n"
+        @"            if (bar)\n"
+        @"                bar.style.display = 'none';\n"
+        @"            return;\n"
+        @"        }\n"
+        @"        ensureBar();\n"
+        @"        place();\n"
+        @"        bar.style.display = 'block';\n"
+        @"    }\n"
+        @"    document.addEventListener('scroll', function(event) {\n"
+        @"        if (!drag)\n"
+        @"            last = (event.target === document) ? rootElement() : event.target;\n"
+        @"        update();\n"
+        @"    }, { capture: true, passive: true });\n"
+        @"    document.addEventListener('mousemove', function(event) {\n"
+        @"        if (drag)\n"
+        @"            drag.el.scrollTop = drag.scrollTop + (event.clientY - drag.y) * drag.scale;\n"
+        @"    }, true);\n"
+        @"    document.addEventListener('mouseup', function() {\n"
+        @"        if (!drag)\n"
+        @"            return;\n"
+        @"        drag = null;\n"
+        @"        update();\n"
+        @"    }, true);\n"
+        @"    window.addEventListener('resize', update);\n"
+        @"    setInterval(update, 250);\n"
+        @"})();\n";
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:str injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO];
+        [controller addUserScript:script];
+    }
     if (!zoom) {
         NSString *str = @"\
 (function() { \
@@ -427,35 +536,12 @@ window.Unity = { \
     }
 }
 
+// 쿠키만 지운다. 개발·테스트용이다.
 + (void)clearCookies
 {
-    [GoatWebViewPlugin resetSharedProcessPool];
-
-    // cf. https://dev.classmethod.jp/smartphone/remove-webview-cookies/
-    NSString *libraryPath = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *cookiesPath = [libraryPath stringByAppendingPathComponent:@"Cookies"];
-    NSString *webKitPath = [libraryPath stringByAppendingPathComponent:@"WebKit"];
-    [[NSFileManager defaultManager] removeItemAtPath:cookiesPath error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:webKitPath error:nil];
-
-    NSHTTPCookieStorage *cookieStorage = [NSHTTPCookieStorage sharedHTTPCookieStorage];
-    if (cookieStorage == nil) {
-        // cf. https://stackoverflow.com/questions/33876295/nshttpcookiestorage-sharedhttpcookiestorage-comes-up-empty-in-10-11
-        cookieStorage = [NSHTTPCookieStorage sharedCookieStorageForGroupContainerIdentifier:@"Cookies"];
-    }
-    [[cookieStorage cookies] enumerateObjectsUsingBlock:^(NSHTTPCookie *cookie, NSUInteger idx, BOOL *stop) {
-        [cookieStorage deleteCookie:cookie];
-    }];
-
-    NSOperatingSystemVersion version = { 10, 11, 0 };
-    if ([[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:version]) {
-        // cf. https://stackoverflow.com/questions/46465070/how-to-delete-cookies-from-wkhttpcookiestore/47928399#47928399
-        NSSet *websiteDataTypes = [WKWebsiteDataStore allWebsiteDataTypes];
-        NSDate *date = [NSDate dateWithTimeIntervalSince1970:0];
-        [[WKWebsiteDataStore defaultDataStore] removeDataOfTypes:websiteDataTypes
-                                                   modifiedSince:date
-                                               completionHandler:^{}];
-    }
+    [[WKWebsiteDataStore defaultDataStore] removeDataOfTypes:[NSSet setWithObject:WKWebsiteDataTypeCookies]
+                                               modifiedSince:[NSDate dateWithTimeIntervalSince1970:0]
+                                           completionHandler:^{}];
 }
 
 + (void)saveCookies
@@ -529,6 +615,34 @@ window.Unity = { \
             }];
         [self addMessage:[NSString stringWithFormat:@"CallOnCookies:%@",result]];
     }
+}
+
+// 0 Default, 1 NoCache, 2 CacheElseLoad, 3 CacheOnly(UniWebViewCacheMode). 범위를 벗어나면 Default다.
+- (void)setCacheMode:(int)mode
+{
+    switch (mode) {
+    case 1: cachePolicy = NSURLRequestReloadIgnoringLocalCacheData; break;
+    case 2: cachePolicy = NSURLRequestReturnCacheDataElseLoad; break;
+    case 3: cachePolicy = NSURLRequestReturnCacheDataDontLoad; break;
+    default: cachePolicy = NSURLRequestUseProtocolCachePolicy; break;
+    }
+}
+
+// 모든 웹뷰가 공유하는 리소스 캐시를, includeStorage이면 웹 저장소까지 지운다(쿠키 제외). 끝나면 OnCacheCleaned를 보낸다.
+- (void)cleanCache:(int)requestId includeStorage:(BOOL)includeStorage
+{
+    NSMutableSet *types;
+    if (includeStorage) {
+        types = [[WKWebsiteDataStore allWebsiteDataTypes] mutableCopy];
+        [types removeObject:WKWebsiteDataTypeCookies];
+    } else {
+        types = [NSMutableSet setWithObjects:WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeDiskCache, nil];
+    }
+    [[WKWebsiteDataStore defaultDataStore] removeDataOfTypes:types
+                                               modifiedSince:[NSDate dateWithTimeIntervalSince1970:0]
+                                           completionHandler:^{
+                                               [self sendMessage:@"OnCacheCleaned" fields:@{@"requestId": @(requestId)}];
+                                           }];
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView
@@ -819,7 +933,7 @@ window.Unity = { \
         return;
     NSString *urlStr = [NSString stringWithUTF8String:url];
     NSURL *nsurl = [NSURL URLWithString:urlStr];
-    NSURLRequest *request = [NSURLRequest requestWithURL:nsurl];
+    NSURLRequest *request = [NSURLRequest requestWithURL:nsurl cachePolicy:cachePolicy timeoutInterval:60];
 
     if ([nsurl.absoluteString hasPrefix:@"file:"]) {
         NSURL *top = [NSURL URLWithString:[[nsurl absoluteString] stringByDeletingLastPathComponent]];
@@ -969,6 +1083,10 @@ window.Unity = { \
             }
             if (deltaY != 0) {
                 CGEventRef cgEvent = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, deltaY * 3, 0);
+                // 그대로 두면 실제 커서 위치로 만들어져 WebKit이 엉뚱한 곳을 스크롤한다(안쪽 overflow 요소가 안 움직임).
+                // 창이 붙지 않은 이벤트는 화면 좌표가 그대로 locationInWindow가 되므로, 화면 좌표가 (x, y)가 되게 넣는다.
+                CGFloat primaryHeight = NSHeight(NSScreen.screens.firstObject.frame);
+                CGEventSetLocation(cgEvent, CGPointMake(location.x, primaryHeight - location.y));
                 NSEvent *scrollEvent = [NSEvent eventWithCGEvent:cgEvent];
                 CFRelease(cgEvent);
                 [view scrollWheel:scrollEvent];
@@ -1211,6 +1329,8 @@ extern "C" {
     void _CWebViewPlugin_ClearCustomHeader(void *instance);
     const char *_CWebViewPlugin_GetCustomHeaderValue(void *instance, const char *headerKey);
     void _CWebViewPlugin_ClearCookie(const char *url, const char *name);
+    void _CWebViewPlugin_SetCacheMode(void *instance, int mode);
+    void _CWebViewPlugin_CleanCache(void *instance, int requestId, BOOL includeStorage);
     void _CWebViewPlugin_ClearCookies();
     void _CWebViewPlugin_SaveCookies();
     void _CWebViewPlugin_GetCookies(void *instance, const char *url);
@@ -1404,6 +1524,18 @@ void _CWebViewPlugin_ClearCustomHeader(void *instance)
 void _CWebViewPlugin_ClearCookie(const char *url, const char *name)
 {
     [GoatWebViewPlugin clearCookie:name of:url];
+}
+
+void _CWebViewPlugin_SetCacheMode(void *instance, int mode)
+{
+    GoatWebViewPlugin *webViewPlugin = (__bridge GoatWebViewPlugin *)instance;
+    [webViewPlugin setCacheMode:mode];
+}
+
+void _CWebViewPlugin_CleanCache(void *instance, int requestId, BOOL includeStorage)
+{
+    GoatWebViewPlugin *webViewPlugin = (__bridge GoatWebViewPlugin *)instance;
+    [webViewPlugin cleanCache:requestId includeStorage:includeStorage];
 }
 
 void _CWebViewPlugin_ClearCookies()

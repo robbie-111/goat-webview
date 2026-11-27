@@ -74,7 +74,7 @@ iOS는 `native/ios/GoatWebViewSDK.xcworkspace`를 열고 `GoatWebViewSDKSample-S
 - `GoatWebViewSDKSample-SwiftUI`: SDK 프레임워크를 링크하는 SwiftUI 샘플. LINE SDK SwiftUI 샘플 구성(`ContentView`, `Player/`, `Support/`, `Utils/`, `Config.xcconfig`)을 따르며 플레이어 입력/인증 화면과 문의 웹뷰를 제공합니다.
 - iOS 15 이상, iPhone·iPad, 외부 패키지 의존성 없음.
 
-Unity Editor(macOS·Windows) 재생, 파일 업로드·권한 처리 등 추가 웹뷰 기능은 후속 작업입니다. Unity 패키지와 샘플(`unity/`)은 작업 중입니다.
+파일 첨부는 Android·iOS 모두 갤러리(사진·동영상)만 지원합니다. Unity Editor(macOS·Windows) 재생 등 추가 웹뷰 기능은 후속 작업입니다. Unity 패키지와 샘플(`unity/`)은 작업 중입니다.
 
 `package.json`은 Unity 패키지 정보를 결정한 뒤 작성합니다. 레퍼런스 출처와 원본 고지는 [Android 출처 문서](native/android/THIRD_PARTY_NOTICES.md), [iOS 출처 문서](native/ios/THIRD_PARTY_NOTICES.md)에 정리합니다.
 
