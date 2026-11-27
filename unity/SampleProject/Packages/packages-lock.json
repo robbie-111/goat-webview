@@ -6,8 +6,7 @@
       "source": "local",
       "dependencies": {
         "com.unity.nuget.newtonsoft-json": "3.2.1",
-        "com.unity.ugui": "1.0.0",
-        "com.unity.external-dependency-manager": "2.1.1"
+        "com.unity.ugui": "1.0.0"
       }
     },
     "com.unity.ext.nunit": {
@@ -18,7 +17,7 @@
     },
     "com.unity.external-dependency-manager": {
       "version": "2.1.1",
-      "depth": 1,
+      "depth": 0,
       "source": "registry",
       "dependencies": {
         "com.unity.modules.uielements": "1.0.0"

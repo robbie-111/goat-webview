@@ -13,7 +13,6 @@
     ],
     "dependencies": {
         "com.unity.nuget.newtonsoft-json": "3.2.1",
-        "com.unity.ugui": "1.0.0",
-        "com.unity.external-dependency-manager": "2.1.1"
+        "com.unity.ugui": "1.0.0"
     }
 }

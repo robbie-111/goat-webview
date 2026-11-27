@@ -1,0 +1,7 @@
+{
+    "name": "Goat.WebView",
+    "rootNamespace": "Goat.WebView",
+    "references": [
+        "UnityEngine.UI"
+    ]
+}

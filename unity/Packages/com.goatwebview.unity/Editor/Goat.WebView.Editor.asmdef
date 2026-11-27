@@ -1,0 +1,10 @@
+{
+    "name": "Goat.WebView.Editor",
+    "rootNamespace": "Goat.WebView.Editor",
+    "references": [
+        "Goat.WebView"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ]
+}

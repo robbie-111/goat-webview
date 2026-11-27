@@ -1,6 +1,0 @@
-{
-    "name": "GoatWebView",
-    "references": [
-        "UnityEngine.UI"
-    ]
-}

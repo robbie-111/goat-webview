@@ -1,4 +1,5 @@
 using System;
+using Goat.WebView;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -89,8 +90,13 @@ public class WebViewSampleController : MonoBehaviour
 
     public void OnClickClearCache()
     {
-        GoatWebView.ClearCache();
-        SetStatus("캐시를 비웠습니다.");
+        // 캐시는 모든 웹뷰가 공유한다. 열린 웹뷰가 없으면 숨긴 임시 웹뷰로 지우고 해제한다.
+        var cleaner = webView != null ? webView : new GameObject("CacheCleaner").AddComponent<GoatWebView>();
+        cleaner.CleanCache(false, () =>
+        {
+            if (cleaner != webView) Destroy(cleaner.gameObject);
+            SetStatus("캐시를 비웠습니다.");
+        });
     }
 
     public void OnClickSafeArea(int index)
